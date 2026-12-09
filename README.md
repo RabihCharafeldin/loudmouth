@@ -20,6 +20,11 @@ confirms the switch while you're in a game.
 Everything runs on the mic's audio thread with about 30 ms of added delay (pitch shifting), and
 every voice is kept about as loud as your normal voice.
 
+## Download
+
+The latest `loudmouth.exe` is on the repository's Releases page. My own settings are in
+[`my-setup/`](my-setup/).
+
 ## Running it
 
 Put `loudmouth.exe` in the Loudmouth folder (next to `config.json` and `sounds`) and run it.

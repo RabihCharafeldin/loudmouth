@@ -1,0 +1,94 @@
+{
+  "mic_device": "Headset Microphone (HyperX Virtual Surround Sound)",
+  "out_device": "CABLE Input (VB-Audio Virtual Cable)",
+  "mon_device": "Headset Earphone (HyperX Virtual Surround Sound)",
+  "mic_volume": 100,
+  "sfx_volume": 200,
+  "mon_volume": 60,
+  "mic_on": true,
+  "monitor_on": true,
+  "stop_hotkey": {
+    "mods": 2,
+    "vk": 96
+  },
+  "geometry": "1080x860+455+74",
+  "sounds": {
+    "Airhorn.wav": {
+      "hotkey": {
+        "mods": 2,
+        "vk": 103
+      },
+      "volume": 100
+    },
+    "Casino jackpot win Sound Effect  Soundboard Link ⬇⬇ - Meme Sounds (trimmed).wav": {
+      "hotkey": {
+        "mods": 0,
+        "vk": 98
+      },
+      "volume": 100
+    },
+    "Jojo cry.mp3": {
+      "hotkey": {
+        "mods": 2,
+        "vk": 100
+      },
+      "volume": 100
+    },
+    "Nasheed - La Ilaha IllAllah ( 𝕊𝕝𝕠𝕨𝕖𝕕 + ℝ𝕖𝕧𝕖𝕣𝕓 ) - LeE.7 (128k) (clip).wav": {
+      "hotkey": {
+        "mods": 0,
+        "vk": 97
+      },
+      "volume": 100
+    },
+    "Thunder Jet - Opening Title (Arabic) w Lyrics & Translation - مقدمة هزيم الرعد (.ogg": {
+      "hotkey": {
+        "mods": 2,
+        "vk": 102
+      },
+      "volume": 100
+    },
+    "Ziad Rahbani - Shou Hal Ayyam (Lyric Video) زياد الرحباني - شو هالأيام (clip).ogg": {
+      "hotkey": {
+        "mods": 2,
+        "vk": 101
+      },
+      "volume": 100
+    },
+    "hava.wav": {
+      "hotkey": {
+        "mods": 2,
+        "vk": 97
+      },
+      "volume": 100
+    },
+    "woman.mp3": {
+      "hotkey": {
+        "mods": 2,
+        "vk": 99
+      },
+      "volume": 100
+    }
+  },
+  "voice": {
+    "enabled": false,
+    "preset": "fairy",
+    "hear": false,
+    "tweaks": {},
+    "custom": {
+      "pitch": -3,
+      "robot": 30,
+      "monster": 0,
+      "alien": 0,
+      "wobble": 0,
+      "distortion": 0,
+      "radio": 0,
+      "retro": 0,
+      "echo": 0,
+      "reverb": 30,
+      "whisper": 0
+    }
+  },
+  "voice_hotkey": null,
+  "voice_hotkeys": {}
+}
