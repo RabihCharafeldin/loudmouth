@@ -1,0 +1,67 @@
+[package]
+name = "loudmouth"
+version = "2.1.0"
+edition = "2024"
+description = "A soundboard that talks through your microphone"
+license = "MIT"
+publish = false
+
+[dependencies]
+anyhow = "1.0.105"
+cpal = "0.18"
+crc32fast = "1.5.6"
+eframe = "0.37"
+egui = "0.37"
+hound = "3"
+log = "0.4.35"
+opus-decoder = "0.1"
+raw-window-handle = "0.6"
+realfft = "3"
+rfd = "0.18"
+rtrb = "0.4"
+rubato = "5"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+symphonia = { version = "0.6", features = ["mp3", "aiff"] }
+unicode-bidi = "0.3"
+vorbis_rs = "0.5"
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_HiDpi",
+    "Win32_System_Com",
+    "Win32_System_Registry",
+    "Win32_Graphics_Dwm",
+] }
+
+[build-dependencies]
+winresource = "0.1"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+# A GUI app is full of pixel maths between f32 and integer types.
+cast_possible_truncation = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+too_many_lines = "allow"
+# Pixel and sample maths reads best with short names (x, y, w, h, s, t).
+many_single_char_names = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# Audio decoding is very slow without optimisation, which makes debug builds painful to use.
+[profile.dev.package."*"]
+opt-level = 2
