@@ -8,6 +8,7 @@ use super::widgets::{self, PillStyle};
 use super::{LoudmouthApp, Popup, Target, icons};
 use crate::audio::voice::{CUSTOM, Category, PRESETS, Preset, Tweak, VoiceSettings, presets};
 use crate::keys::Hotkey;
+use crate::overlay::Corner;
 use crate::player::Kind;
 
 const TILE_H: f32 = 68.0;
@@ -20,17 +21,12 @@ pub(super) enum VoiceMenuAction {
     SetHotkey,
     RemoveHotkey,
     Reset,
+    /// Add the voice to the quick-switch list, or take it off.
+    Star,
 }
 
 fn category_color(c: Category) -> Color32 {
-    theme::TILE_COLORS[match c {
-        Category::Characters => 1,
-        Category::Creatures => 2,
-        Category::SciFi => 5,
-        Category::Games => 4,
-        Category::Radio => 3,
-        Category::Fun => 9,
-    }]
+    theme::TILE_COLORS[c.color_index()]
 }
 
 /// Text cut to one line with an ellipsis.
@@ -106,6 +102,8 @@ impl LoudmouthApp {
             ui.set_width(width);
             self.voice_notice(ui);
             self.current_voice_card(ui);
+            ui.add_space(12.0);
+            self.quick_switch_card(ui);
             ui.add_space(20.0);
             for category in Category::ALL {
                 self.voice_section(ui, category);
@@ -201,18 +199,119 @@ impl LoudmouthApp {
         });
     }
 
+    fn is_starred(&self, id: &str) -> bool {
+        self.cfg.voice_favorites.iter().any(|f| f == id)
+    }
+
+    fn toggle_star(&mut self, id: &str) {
+        if self.is_starred(id) {
+            self.cfg.voice_favorites.retain(|f| f != id);
+        } else {
+            self.cfg.voice_favorites.push(id.to_owned());
+        }
+        self.sync_quick();
+        self.save_soon();
+    }
+
+    /// Switching voices without leaving the game: the step hotkeys and the card drawn on top of it.
+    fn quick_switch_card(&mut self, ui: &mut Ui) {
+        widgets::card(CARD, 18, 18).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                widgets::label(ui, icons::GAME_CONTROLLER, theme::icon_small(), ACCENT);
+                widgets::label(ui, "In-game quick switch", theme::body_bold(), TEXT);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if widgets::pill(ui, Some(icons::PLAY), "Test", PillStyle::PLAIN.small())
+                        .on_hover_text("Shows the card for a few seconds, where it will appear in game")
+                        .clicked()
+                    {
+                        self.core.preview_overlay();
+                    }
+                    let mut corner = self.cfg.overlay_corner;
+                    egui::ComboBox::from_id_salt("overlay-corner")
+                        .width(128.0)
+                        .selected_text(egui::RichText::new(corner.title()).color(TEXT))
+                        .show_ui(ui, |ui| {
+                            for c in Corner::ALL {
+                                ui.selectable_value(&mut corner, c, c.title());
+                            }
+                        });
+                    let mut on = self.cfg.overlay_on;
+                    let switched = widgets::switch(ui, &mut on, ACCENT)
+                        .on_hover_text("Shows the voice you switched to on top of the game for a moment")
+                        .changed();
+                    widgets::label(ui, "Show card in game", theme::small(), MUTED);
+                    if switched || corner != self.cfg.overlay_corner {
+                        self.cfg.overlay_on = on;
+                        self.cfg.overlay_corner = corner;
+                        self.sync_quick();
+                        self.save_soon();
+                    }
+                });
+            });
+            ui.add_space(12.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                let rows = [
+                    ("Next voice", Target::VoiceNext, self.cfg.voice_next_hotkey, "to step to the next voice"),
+                    ("Previous voice", Target::VoicePrevious, self.cfg.voice_prev_hotkey, "to step to the previous voice"),
+                    ("Show list", Target::VoiceList, self.cfg.overlay_hotkey, "to show or hide the voice list in game"),
+                ];
+                for (label, target, hotkey, subject) in rows {
+                    widgets::label(ui, label, theme::small(), MUTED);
+                    let (text, color) = hotkey.map_or(("none".to_owned(), DIM), |h| (h.to_string(), TEXT));
+                    widgets::chip(ui, &text, theme::small_bold(), color, TILE, vec2(10.0, 5.0));
+                    let set = if hotkey.is_some() { "Change" } else { "Set" };
+                    if widgets::pill(ui, None, set, PillStyle::PLAIN.small()).clicked() {
+                        self.capture_hotkey(target.clone(), subject.into(), false);
+                    }
+                    if hotkey.is_some()
+                        && widgets::pill(ui, Some(icons::X), "", PillStyle::PLAIN.small())
+                            .on_hover_text("Remove this hotkey")
+                            .clicked()
+                    {
+                        self.assign(&target, None);
+                    }
+                    ui.add_space(14.0);
+                }
+            });
+            ui.add_space(10.0);
+            let starred = self.cfg.voice_favorites.len();
+            let which = match starred {
+                0 => "Next and previous step through every voice. Right-click a voice and star it to step through just your favourites.".to_owned(),
+                1 => "Next and previous step through your 1 starred voice. Right-click more voices to star them.".to_owned(),
+                n => format!("Next and previous step through your {n} starred voices, in the order you starred them."),
+            };
+            widgets::wrapped(
+                ui,
+                format!("{which} The card can't draw over a game in exclusive fullscreen: use borderless or windowed mode."),
+                theme::small(),
+                DIM,
+            );
+        });
+    }
+
     fn tweak_sliders(&mut self, ui: &mut Ui, preset: &'static Preset, color: Color32) {
         let mut t = self.cfg.voice.tweak(preset.id);
         let before = t;
         let gap = 28.0;
         let reset_w = 96.0;
-        let col = ((ui.available_width() - gap - reset_w - 14.0) / 2.0).max(160.0);
+        let col = ((ui.available_width() - 2.0 * gap - reset_w - 14.0) / 3.0).max(130.0);
         ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
             ui.spacing_mut().item_spacing.x = gap;
             ui.allocate_ui_with_layout(vec2(col, 0.0), Layout::top_down(Align::Min), |ui| {
                 let value = if t.pitch == 0 { "as designed".to_owned() } else { semitones(t.pitch) };
                 slider_header(ui, "Pitch", &value);
                 widgets::range_slider(ui, &mut t.pitch, (-12, 12), 0, 1, color, Some(col));
+            });
+            ui.allocate_ui_with_layout(vec2(col, 0.0), Layout::top_down(Align::Min), |ui| {
+                let value = match t.size {
+                    0 => "as designed".to_owned(),
+                    n if n > 0 => format!("smaller {n:+}"),
+                    n => format!("bigger {n}"),
+                };
+                slider_header(ui, "Size", &value);
+                widgets::range_slider(ui, &mut t.size, (-12, 12), 0, 1, color, Some(col));
             });
             ui.allocate_ui_with_layout(vec2(col, 0.0), Layout::top_down(Align::Min), |ui| {
                 slider_header(ui, "Effect strength", &format!("{}%", t.effects));
@@ -344,10 +443,15 @@ impl LoudmouthApp {
 
         let text_x = rect.left() + 64.0;
         let text_w = rect.right() - text_x - 14.0;
-        let name = one_line(ui, preset.name, theme::tile(), TEXT, text_w - if live { 16.0 } else { 0.0 });
+        let marks = if live { 16.0 } else { 0.0 } + if self.is_starred(preset.id) { 18.0 } else { 0.0 };
+        let name = one_line(ui, preset.name, theme::tile(), TEXT, text_w - marks);
         p.galley(pos2(text_x, rect.top() + 14.0), name, TEXT);
         if live {
             p.circle_filled(pos2(rect.right() - 16.0, rect.top() + 16.0), 4.5, GOOD);
+        }
+        if self.is_starred(preset.id) {
+            let x = rect.right() - if live { 34.0 } else { 16.0 };
+            p.text(pos2(x, rect.top() + 16.0), Align2::CENTER_CENTER, icons::STAR, FontId::proportional(13.0), WARN);
         }
 
         // the hotkey sits at the end of the second line, and the description gives way to it
@@ -390,6 +494,8 @@ impl LoudmouthApp {
         if has_hotkey {
             items.push(Some((icons::X, "Remove hotkey", VoiceMenuAction::RemoveHotkey, false)));
         }
+        let star = if self.is_starred(id) { "Remove from quick switch" } else { "Add to quick switch" };
+        items.push(Some((icons::STAR, star, VoiceMenuAction::Star, false)));
         if adjusted {
             items.push(Some((icons::ARROW_COUNTER_CLOCKWISE, "Reset sliders", VoiceMenuAction::Reset, false)));
         }
@@ -405,6 +511,7 @@ impl LoudmouthApp {
                 self.capture_hotkey(Target::Voice(id.to_owned()), subject, false);
             }
             VoiceMenuAction::RemoveHotkey => self.assign(&Target::Voice(id.to_owned()), None),
+            VoiceMenuAction::Star => self.toggle_star(id),
             VoiceMenuAction::Reset => {
                 let id = id.to_owned();
                 self.update_voice(|v| {

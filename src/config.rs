@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::audio::voice::VoiceSettings;
 use crate::keys::Hotkey;
+use crate::overlay::Corner;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SoundSettings {
@@ -38,6 +39,7 @@ fn yes() -> bool {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[expect(clippy::struct_excessive_bools, reason = "independent on/off settings")]
 pub struct Config {
     #[serde(default)]
     pub mic_device: String,
@@ -71,6 +73,29 @@ pub struct Config {
     /// Voice id -> the hotkey that picks it.
     #[serde(default)]
     pub voice_hotkeys: BTreeMap<String, Hotkey>,
+    /// Become Windows' default microphone while open, and give it back on closing.
+    #[serde(default = "yes")]
+    pub take_over_mic: bool,
+    /// The microphone to give the default back to: Windows' id for it, and its name.
+    #[serde(default)]
+    pub real_mic: String,
+    #[serde(default)]
+    pub real_mic_name: String,
+    /// The voices that "next voice" and "previous voice" step through (all of them when empty).
+    #[serde(default)]
+    pub voice_favorites: Vec<String>,
+    #[serde(default)]
+    pub voice_next_hotkey: Option<Hotkey>,
+    #[serde(default)]
+    pub voice_prev_hotkey: Option<Hotkey>,
+    /// Shows or hides the quick-switch list on top of the game.
+    #[serde(default)]
+    pub overlay_hotkey: Option<Hotkey>,
+    /// Show the in-game card when a hotkey changes the voice.
+    #[serde(default = "yes")]
+    pub overlay_on: bool,
+    #[serde(default)]
+    pub overlay_corner: Corner,
     /// Anything else in the file is kept as it was.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -181,6 +206,8 @@ mod tests {
         assert_eq!((cfg.mic_volume, cfg.sfx_volume, cfg.mon_volume), (100, 70, 50));
         assert!(cfg.mic_on && cfg.monitor_on);
         assert!(!cfg.voice.enabled, "the voice changer starts off");
+        assert!(cfg.overlay_on && cfg.overlay_corner == Corner::TopRight && cfg.voice_favorites.is_empty());
+        assert!(cfg.take_over_mic && cfg.real_mic.is_empty());
     }
 
     #[test]
@@ -189,6 +216,10 @@ mod tests {
         cfg.voice.enabled = true;
         cfg.voice.preset = "demon".into();
         cfg.voice_hotkeys.insert("demon".into(), Hotkey { mods: 2, vk: 0x31 });
+        cfg.voice_favorites = vec!["demon".into(), "robot".into()];
+        cfg.voice_next_hotkey = Some(Hotkey { mods: 2, vk: 0x69 });
+        cfg.overlay_corner = Corner::BottomLeft;
+        cfg.overlay_on = false;
         let back: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
         assert_eq!(back, cfg);
         assert!(back.extra.is_empty(), "the new keys aren't mistaken for unknown ones");

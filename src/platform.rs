@@ -18,6 +18,27 @@ pub fn open_folder(dir: &Path) {
     }
 }
 
+/// Opens a web page in the default browser.
+pub fn open_url(url: &str) {
+    #[cfg(windows)]
+    let result = std::process::Command::new("explorer").arg(url).spawn();
+    #[cfg(target_os = "macos")]
+    let result = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let result = std::process::Command::new("xdg-open").arg(url).spawn();
+    if let Err(e) = result {
+        log::warn!("opening {url}: {e}");
+    }
+}
+
+/// Opens Windows' list of recording devices, where the default microphone is chosen.
+pub fn open_recording_devices() {
+    #[cfg(windows)]
+    if let Err(e) = std::process::Command::new("control").arg("mmsys.cpl,,1").spawn() {
+        log::warn!("opening the sound settings: {e}");
+    }
+}
+
 /// Shows a file selected in Explorer.
 pub fn show_in_folder(file: &Path) {
     #[cfg(windows)]

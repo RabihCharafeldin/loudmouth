@@ -78,6 +78,13 @@ impl Biquad {
         Self::new(f32::midpoint(1.0, c), -(1.0 + c), f32::midpoint(1.0, c), 1.0 + alpha, -2.0 * c, 1.0 - alpha)
     }
 
+    /// Passes a band around `hz` (at full level in the middle) and rejects the rest.
+    pub fn bandpass(sr: f32, hz: f32, q: f32) -> Self {
+        let (c, s) = Self::omega(sr, hz);
+        let alpha = s / (2.0 * q);
+        Self::new(alpha, 0.0, -alpha, 1.0 + alpha, -2.0 * c, 1.0 - alpha)
+    }
+
     /// A bell boost or cut of `db` around `hz`.
     pub fn peaking(sr: f32, hz: f32, q: f32, db: f32) -> Self {
         let (c, s) = Self::omega(sr, hz);
@@ -166,6 +173,17 @@ impl DelayLine {
         let a = self.buf[self.pos.wrapping_sub(i) & self.mask];
         let b = self.buf[self.pos.wrapping_sub(i + 1) & self.mask];
         a + (b - a) * f
+    }
+
+    /// Like [`read`](Self::read), with a smooth curve through four samples instead of a straight
+    /// line between two: keeps the highs when audio is replayed at another speed.
+    pub fn read_smooth(&self, d: f32) -> f32 {
+        let d = d.clamp(1.0, (self.mask - 3) as f32);
+        let i = d as usize;
+        let t = d - i as f32;
+        let at = |k: usize| self.buf[self.pos.wrapping_sub(k) & self.mask];
+        // newer samples have smaller delays, so the curve runs from i+2 (oldest) to i-1
+        crate::audio::mic::hermite(at(i + 2), at(i + 1), at(i), at(i - 1), 1.0 - t)
     }
 
     pub fn clear(&mut self) {

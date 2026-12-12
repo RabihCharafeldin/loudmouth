@@ -9,10 +9,12 @@
 
 mod audio;
 mod config;
+mod endpoints;
 mod hotkeys;
 mod keys;
 mod library;
 mod logger;
+mod overlay;
 mod platform;
 mod player;
 mod ui;

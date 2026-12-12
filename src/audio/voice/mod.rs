@@ -6,13 +6,17 @@
 //! different voice crossfades through your plain voice for a few milliseconds, so it never clicks.
 
 mod dsp;
+mod extras;
+pub mod pitch;
 pub mod presets;
 mod spectral;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use dsp::{Biquad, Crusher, DelayLine, Echo, Envelope, ModDelay, Noise, Phase, PitchShifter, Reverb};
+use dsp::{Biquad, Crusher, DelayLine, Echo, ModDelay, Noise, Phase, PitchShifter, Reverb};
+use extras::{CHORDS, Crackle, Detector, Stutter, Vocoder, Wah};
+use pitch::{Contour, Grains, PitchTracker, Tuner};
 pub use presets::{CUSTOM, Category, PRESETS, Preset, Tweak, VoiceParams, VoiceSettings};
 use spectral::{Mode, Spectral};
 
@@ -41,13 +45,22 @@ impl Link {
 
 /// 10 ms crossfades.
 const FADE_STEP: f32 = 1.0 / 480.0;
-/// Mic levels for "you are talking" and for the noise gate (opens above, closes below).
-const TALKING: f32 = 0.008;
-const GATE_OPEN: f32 = 0.006;
-const GATE_CLOSE: f32 = 0.003;
+/// The pitch plan is worked out again every this many samples.
+const CONTROL: usize = 32;
 
 fn ratio(semitones: f32) -> f32 {
     2f32.powf(semitones / 12.0)
+}
+
+fn contour(p: &VoiceParams) -> Contour {
+    Contour {
+        pitch: p.pitch,
+        intonation: p.intonation,
+        centre_hz: p.centre_hz,
+        scale: p.scale,
+        crack: p.crack,
+        drift: p.drift,
+    }
 }
 
 /// Keeps every voice about as loud as your plain voice, whatever the effects do to the level.
@@ -75,8 +88,8 @@ impl LevelMatch {
             self.input += (dry * dry - self.input) * self.coef;
             self.output += (wet * wet - self.output) * self.coef;
             if self.output > 1e-9 && self.input > 1e-9 {
-                // -9 dB .. +12 dB
-                let target = (self.input / self.output).sqrt().clamp(0.35, 4.0);
+                // -16 dB .. +12 dB
+                let target = (self.input / self.output).sqrt().clamp(0.16, 4.0);
                 self.gain += (target - self.gain) * self.glide;
             }
         }
@@ -101,21 +114,29 @@ pub struct VoiceChain {
     /// The effects' memory holds old audio and must be cleared before they're heard again.
     stale: bool,
 
-    level: Envelope,
+    detector: Detector,
     gate: f32,
-    gate_open: bool,
     hiss_level: f32,
-    /// Samples since the mic was last above the talking level.
-    quiet_for: usize,
     talk_time: usize,
     /// Samples since you stopped talking, for the radio "beep, kssh".
     tail: Option<usize>,
     noise: Noise,
     beep: Phase,
 
+    stutter: Stutter,
     vibrato: ModDelay,
-    shifter: PitchShifter,
+    tracker: PitchTracker,
+    tuner: Tuner,
+    contour: Contour,
+    formant_ratio: f32,
+    control: usize,
+    grains: Grains,
     harmonies: [PitchShifter; 2],
+    vocoder: Vocoder,
+    /// The vocoder's lowest note when it follows your voice.
+    voc_root: f32,
+    wah: Wah,
+    crackle: Crackle,
     robot: Spectral,
     whisper: Spectral,
     aligned_dry: DelayLine,
@@ -146,18 +167,26 @@ impl VoiceChain {
             on: false,
             mix: 0.0,
             stale: true,
-            level: Envelope::new(sr, 1.0, 120.0),
+            detector: Detector::new(sr),
             gate: 0.0,
-            gate_open: false,
             hiss_level: 0.0,
-            quiet_for: usize::MAX / 2,
             talk_time: 0,
             tail: None,
             noise: Noise::new(0x00c0_ffee),
             beep: Phase::default(),
+            stutter: Stutter::new(sr),
             vibrato: ModDelay::new((0.02 * sr) as usize),
-            shifter: PitchShifter::new(sr),
+            tracker: PitchTracker::new(sr),
+            tuner: Tuner::new(),
+            contour: contour(&VoiceParams::CLEAN),
+            formant_ratio: 1.0,
+            control: 0,
+            grains: Grains::new(),
             harmonies: [PitchShifter::new(sr), PitchShifter::new(sr)],
+            vocoder: Vocoder::new(sr),
+            voc_root: 130.0,
+            wah: Wah::default(),
+            crackle: Crackle::new(),
             robot: Spectral::default(),
             whisper: Spectral::default(),
             aligned_dry: DelayLine::new(Spectral::LATENCY + 4),
@@ -213,22 +242,28 @@ impl VoiceChain {
         retune(&mut self.peak, filter(p.peak_db != 0.0, Biquad::peaking(sr, p.peak_hz, p.peak_q, p.peak_db)));
         retune(&mut self.bass, filter(p.bass_db != 0.0, Biquad::low_shelf(sr, 250.0, p.bass_db)));
         retune(&mut self.treble, filter(p.treble_db != 0.0, Biquad::high_shelf(sr, 4000.0, p.treble_db)));
+        self.contour = contour(&p);
+        self.formant_ratio = ratio(p.formant);
         self.current = p;
     }
 
     fn reset(&mut self) {
-        self.level.clear();
+        self.detector.clear();
         self.gate = 0.0;
-        self.gate_open = false;
         self.hiss_level = 0.0;
-        self.quiet_for = usize::MAX / 2;
         self.talk_time = 0;
         self.tail = None;
+        self.stutter.clear();
         self.vibrato.clear();
-        self.shifter.clear();
+        self.tracker.clear();
+        self.tuner.clear();
+        self.control = 0;
+        self.grains.clear();
         for h in &mut self.harmonies {
             h.clear();
         }
+        self.vocoder.clear();
+        self.wah.clear();
         self.robot.clear();
         self.whisper.clear();
         self.aligned_dry.clear();
@@ -256,7 +291,7 @@ impl VoiceChain {
             if !wanted {
                 self.stale = true;
                 // keep the pitch shifters' memory current, so they start cleanly
-                self.shifter.feed(x);
+                self.grains.feed(x);
                 for h in &mut self.harmonies {
                     h.feed(x);
                 }
@@ -267,7 +302,7 @@ impl VoiceChain {
             }
         }
         let target = if wanted { 1.0 } else { 0.0 };
-        self.mix = if self.mix < target { (self.mix + FADE_STEP).min(1.0) } else { (self.mix - FADE_STEP).max(0.0) };
+        self.mix = if self.mix < target { (self.mix + FADE_STEP).min(1.0) } else { (self.mix - FADE_STEP).max(target) };
         let wet = self.run(x);
         x + (wet - x) * self.mix
     }
@@ -275,21 +310,18 @@ impl VoiceChain {
     fn run(&mut self, x: f32) -> f32 {
         let p = self.current;
         let sr = self.sr;
-        let level = self.level.process(x);
-        // short gaps between words still count as talking
-        self.quiet_for = if level > TALKING { 0 } else { self.quiet_for.saturating_add(1) };
-        let talking = self.quiet_for < (0.3 * sr) as usize;
+        let heard = self.detector.process(x);
+        let talking = heard.talking;
 
         let mut s = x;
         if p.gate {
-            if level > GATE_OPEN {
-                self.gate_open = true;
-            } else if level < GATE_CLOSE {
-                self.gate_open = false;
-            }
-            let (target, speed) = if self.gate_open { (1.0, 0.02) } else { (0.0, 0.0008) };
+            // opens in a millisecond, closes gently, so word endings trail off instead of being cut
+            let (target, speed) = if heard.open { (1.0, 0.02) } else { (0.0, 0.0004) };
             self.gate += (target - self.gate) * speed;
             s *= self.gate;
+        }
+        if p.glitch > 0.0 {
+            s = self.stutter.process(s, p.glitch, talking, sr);
         }
 
         if p.vibrato > 0.0 {
@@ -297,12 +329,24 @@ impl VoiceChain {
             s = self.vibrato.process(s, depth + 2.0, depth, p.vibrato_hz, 0.0, sr);
         }
 
-        // pitch, plus any extra voices
-        let mut v = if p.pitch == 0.0 {
-            self.shifter.feed(s);
-            s
+        // work out what the pitch should do, a few hundred times a second
+        if p.listens_for_pitch() {
+            self.tracker.feed(s);
+            if self.control == 0 {
+                self.control = CONTROL;
+                self.tuner.update(&self.contour, self.tracker.period(), sr, CONTROL as f32);
+                if self.tuner.out_hz() > 0.0 {
+                    self.voc_root = self.tuner.out_hz();
+                }
+            }
+            self.control -= 1;
+        }
+        // pitch and size, plus any extra voices
+        let mut v = if p.reshapes_pitch() {
+            self.grains.process(s, self.tracker.period(), self.tuner.ratio(), self.formant_ratio)
         } else {
-            self.shifter.process(s, ratio(p.pitch))
+            self.grains.feed(s);
+            s
         };
         let mut voices = 1.0;
         for (shifter, &(semitones, level)) in self.harmonies.iter_mut().zip(&p.harmony) {
@@ -331,6 +375,13 @@ impl VoiceChain {
             v = out;
         }
 
+        if p.vocoder > 0.0 {
+            let root = if p.vocoder_hz > 0.0 { p.vocoder_hz } else { self.voc_root.clamp(55.0, 520.0) };
+            let chord = CHORDS[usize::from(p.vocoder_chord).min(CHORDS.len() - 1)];
+            let sung = self.vocoder.process(v, root, chord, sr);
+            v += (sung - v) * p.vocoder.min(1.0);
+        }
+
         if p.ring > 0.0 {
             v *= 1.0 - p.ring + p.ring * self.ring.sine(p.ring_hz, sr);
         }
@@ -339,11 +390,21 @@ impl VoiceChain {
             v = self.crusher.process(v, p.crush_bits, p.crush_every);
         }
 
-        // radio hiss while talking, then "beep, kssh" when you stop
-        if p.hiss > 0.0 {
+        if p.wah > 0.0 {
+            let swept = self.wah.process(v, p.wah_hz, heard.level, sr);
+            v += (swept - v) * p.wah.min(1.0);
+        }
+
+        // radio hiss and record crackle while talking, then "beep, kssh" when you stop
+        if p.hiss > 0.0 || p.crackle > 0.0 {
             let target = if talking { 1.0 } else { 0.0 };
             self.hiss_level += (target - self.hiss_level) * if talking { 0.003 } else { 0.0005 };
-            v += self.noise.sample() * p.hiss * 0.3 * self.hiss_level;
+            if p.hiss > 0.0 {
+                v += self.noise.sample() * p.hiss * 0.3 * self.hiss_level;
+            }
+            if p.crackle > 0.0 {
+                v += self.crackle.sample(p.crackle, sr) * 0.35 * self.hiss_level;
+            }
         }
         if p.squelch || p.beep {
             v += self.radio_tail(talking, p.beep, p.squelch);
@@ -517,7 +578,7 @@ mod tests {
         let mut settings = VoiceSettings { enabled: true, preset: "demon".into(), ..VoiceSettings::default() };
         link.set(true, settings.params());
         run(&mut chain, &speech(0.3));
-        settings.set_tweak("demon", Tweak { pitch: 0, effects: 60 });
+        settings.set_tweak("demon", Tweak { pitch: 0, effects: 60, size: 0 });
         link.set(true, settings.params());
         chain.sync();
         assert!(chain.pending.is_none(), "applied in place");
@@ -536,5 +597,99 @@ mod tests {
         let silence = rms(&out[out.len() - 4_800..]);
         assert!(after > 0.01, "beep and squelch after talking: {after}");
         assert!(silence < 0.001, "then quiet: {silence}");
+    }
+
+    /// Renders real recordings through every voice and prints how each came out. Not part of the
+    /// normal run: set `LOUDMOUTH_RENDER_IN` to a folder of mono WAV recordings and
+    /// `LOUDMOUTH_RENDER_OUT` to a folder for the results, then run this test with `--ignored`.
+    #[test]
+    #[ignore = "needs recordings; see the comment"]
+    fn render_every_voice() {
+        let (Ok(src), Ok(dest)) = (std::env::var("LOUDMOUTH_RENDER_IN"), std::env::var("LOUDMOUTH_RENDER_OUT")) else {
+            panic!("set LOUDMOUTH_RENDER_IN and LOUDMOUTH_RENDER_OUT");
+        };
+        std::fs::create_dir_all(&dest).unwrap();
+        let mut worst: Vec<String> = Vec::new();
+        for entry in std::fs::read_dir(&src).unwrap().filter_map(Result::ok) {
+            let path = entry.path();
+            if path.extension().is_none_or(|e| e != "wav") {
+                continue;
+            }
+            let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+            let mut reader = hound::WavReader::open(&path).unwrap();
+            assert_eq!(reader.spec().sample_rate, 48_000, "48 kHz recordings only");
+            let channels = usize::from(reader.spec().channels);
+            let mut input: Vec<f32> =
+                reader.samples::<i16>().step_by(channels).map(|s| f32::from(s.unwrap()) / 32_768.0).collect();
+            input.extend(std::iter::repeat_n(0.0, 48_000)); // a second of quiet for the tails
+            println!("\n== {stem}: {:.1} s", input.len() as f32 / SR);
+            println!("{:<16} {:>6} {:>6} {:>7} {:>8} {:>7}", "voice", "level", "peak", "jump", "gaps ms", "tail");
+            // 20 ms frames of the recording that are clearly speech
+            let frame = 960;
+            let in_rms: Vec<f32> = input.chunks(frame).map(rms).collect();
+            let loud = in_rms.iter().copied().fold(0.0, f32::max);
+            let spoken: Vec<bool> = in_rms.iter().map(|&r| r > 0.12 * loud).collect();
+            let reference = rms(&input
+                .chunks(frame)
+                .zip(&spoken)
+                .filter(|(_, s)| **s)
+                .flat_map(|(c, _)| c.to_vec())
+                .collect::<Vec<_>>());
+            for preset in PRESETS {
+                let link = Arc::new(Link::default());
+                let mut chain = VoiceChain::new(link.clone(), SR);
+                let params =
+                    if preset.id == CUSTOM { VoiceSettings::default().custom.params(200) } else { preset.params };
+                link.set(true, params);
+                let out = run(&mut chain, &input);
+                assert!(out.iter().all(|s| s.is_finite()), "{}", preset.id);
+                let out_rms: Vec<f32> = out.chunks(frame).map(rms).collect();
+                // a gap: you are speaking (for 3 frames running) and nothing comes out around then
+                let mut gap_frames = 0;
+                for i in 2..spoken.len().saturating_sub(4) {
+                    if spoken[i - 2] && spoken[i - 1] && spoken[i] {
+                        let near = out_rms[i..i + 4].iter().copied().fold(0.0, f32::max);
+                        if near < 0.03 * in_rms[i] {
+                            gap_frames += 1;
+                        }
+                    }
+                }
+                let active: Vec<f32> =
+                    out.chunks(frame).zip(&spoken).filter(|(_, s)| **s).flat_map(|(c, _)| c.to_vec()).collect();
+                let level = rms(&active) / reference;
+                let peak = out.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+                let jump = out.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+                let tail = rms(&out[out.len() - 4_800..]);
+                println!(
+                    "{:<16} {:>6.2} {:>6.2} {:>7.3} {:>8} {:>7.4}",
+                    preset.id,
+                    level,
+                    peak,
+                    jump,
+                    gap_frames * 20,
+                    tail
+                );
+                if gap_frames > 0 || !(0.5..2.0).contains(&level) || peak > 1.0 {
+                    worst.push(format!(
+                        "{stem}/{}: level {level:.2}, peak {peak:.2}, gaps {} ms",
+                        preset.id,
+                        gap_frames * 20
+                    ));
+                }
+                let spec = hound::WavSpec {
+                    channels: 1,
+                    sample_rate: 48_000,
+                    bits_per_sample: 16,
+                    sample_format: hound::SampleFormat::Int,
+                };
+                let file = std::path::Path::new(&dest).join(format!("{stem}__{}.wav", preset.id));
+                let mut writer = hound::WavWriter::create(file, spec).unwrap();
+                for s in &out {
+                    writer.write_sample((s.clamp(-1.0, 1.0) * 32_767.0) as i16).unwrap();
+                }
+                writer.finalize().unwrap();
+            }
+        }
+        println!("\n{} to look at:\n{}", worst.len(), worst.join("\n"));
     }
 }

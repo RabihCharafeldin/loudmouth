@@ -173,6 +173,12 @@ impl Shared {
     }
 
     fn report(&self, msg: String) {
+        // Windows reports every late or lost block of audio this way. It is over in a few
+        // milliseconds and the mic hand-off smooths it out, so it isn't worth a red warning.
+        if msg.contains("underrun or overrun") {
+            log::warn!("{msg}");
+            return;
+        }
         log::error!("{msg}");
         if let Ok(mut e) = self.errors.lock()
             && e.len() < 20
