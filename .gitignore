@@ -1,1 +1,8 @@
-/target
+/target/
+/build/kit/
+*.exe
+*.pdb
+/sounds/
+/config.json
+/crash.txt
+/loudmouth.log

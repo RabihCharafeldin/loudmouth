@@ -1,0 +1,129 @@
+/// The in-game card: which voice you switched to, on top of the game, and the list of your
+/// quick-switch voices while you step through them.
+///
+/// It is an ordinary always-on-top window that never takes the keyboard or the mouse, so the game
+/// keeps the focus and nothing is put into the game itself.
+namespace loudmouth.ui
+
+const CARD_W: f32 = 340.0
+const HEAD: f32 = 72.0
+const LINE: f32 = 30.0
+/// The most voices listed at once; a longer list scrolls with the one in use.
+const MOST: u64 = 8
+const FADE_MS: u64 = 160
+
+const BACK: u32 = 0x101118
+const RIM: u32 = 0x343646
+const BRIGHT: u32 = 0xf0f1f8
+const SOFT: u32 = 0x9699ac
+const LIT: u32 = 0x34d399
+
+pub struct CardView {
+    hwnd: u64 = 0
+    canvas: Canvas = Canvas { glass: true }
+    dc: u64 = 0, bitmap: u64 = 0, bits: u64 = 0
+    shown: bool = false
+    /// When it starts to fade, in milliseconds; 0 stays.
+    hide_at: u64 = 0
+}
+
+/// Which rows are visible: the first, and how many.
+fn visible_rows(rows: u64, current: Option<u64>) -> (u64, u64) {
+    let n = std.num.min(rows, MOST)
+    let at = current ?? 0
+    (std.num.min(at.saturating_sub(MOST / 2 - 1), rows - n), n)
+}
+
+/// Where the card goes on a screen.
+fn corner_place(c: loudmouth.app.Corner, r: loudmouth.win.Rect, w: i32, h: i32, margin: i32) -> (i32, i32) {
+    let i = c.index()
+    let x = if i % 3 == 0 { r.left + margin } else if i % 3 == 1 { r.left + (r.right - r.left - w) / 2 } else { r.right - margin - w }
+    (x, if i < 3 { r.top + margin } else { r.bottom - margin - h })
+}
+
+fn CardView.write(mut v: CardView, mut l: Letters, x: f32, cy: f32, w: f32, f: Font, s: str, rgb: u32, side: u64) needs { loudmouth.win.Win } {
+    if s.len() == 0 || w < 8.0 { return }
+    let i = l.run(f, s, w, ONE_LINE, v.canvas.scale)
+    let tw = l.runs[i].w.to_f32() / v.canvas.scale
+    let left = if side == 0 { x } else if side == 1 { x + (w - tw) * 0.5 } else { x + w - tw }
+    v.canvas.stamp(l.runs[i], px(v.canvas, left), px(v.canvas, cy - l.runs[i].h.to_f32() / v.canvas.scale * 0.5), rgb)
+}
+
+/// Draws the card and puts it on the screen the game is on.
+pub fn CardView.show(mut v: CardView, mut l: Letters, c: loudmouth.app.Card, corner: loudmouth.app.Corner, now: u64) needs { loudmouth.win.Win } {
+    if v.hwnd == 0 { return }
+    let scale = std.f32.max(loudmouth.win.Win.system_dpi().to_f32() / 96.0, 1.0)
+    let (first, n) = visible_rows(c.rows.len(), c.current)
+    let tall = HEAD + (if n > 0 { n.to_f32() * LINE + 10.0 + (if c.hint.len() > 0 { 28.0 } else { 0.0 }) } else { 0.0 })
+    let w = std.f32.round(CARD_W * scale).to_i64()
+    let h = std.f32.round(tall * scale).to_i64()
+    v.canvas.resize(w, h, scale)
+    for p in mut v.canvas.px { p = 0 }
+    v.canvas.round(box(0.0, 0.0, CARD_W, tall), 16.0, RIM, 0.95)
+    v.canvas.round(box(1.5, 1.5, CARD_W - 3.0, tall - 3.0), 14.5, BACK, 0.93)
+    let accent = if c.on { c.accent } else { SOFT }
+    v.canvas.round(box(14.0, 16.0, 5.0, HEAD - 32.0), 2.5, accent, 1.0)
+    let state = if c.on { LIT } else { SOFT }
+    v.canvas.round(box(CARD_W - 60.0, 24.0, 46.0, 24.0), 12.0, state, 0.2)
+    v.write(mut l, CARD_W - 60.0, 36.0, 46.0, SMALL_BOLD, if c.on { "ON" } else { "OFF" }, state, 1)
+    v.write(mut l, 30.0, 26.0, CARD_W - 98.0, Font { size: 20.0, bold: true }, c.name, if c.on { BRIGHT } else { SOFT }, 0)
+    v.write(mut l, 30.0, 49.0, CARD_W - 98.0, Font { size: 12.5 }, c.blurb, SOFT, 0)
+    if n > 0 {
+        v.canvas.rect(box(14.0, HEAD - 5.0, CARD_W - 28.0, 1.0), RIM)
+        for k in 0..n {
+            let i = first + k
+            let y = HEAD + k.to_f32() * LINE
+            let here = c.current == .Some(i)
+            if here { v.canvas.round(box(8.0, y + 1.0, CARD_W - 16.0, LINE - 2.0), 8.0, c.accent, if c.on { 0.32 } else { 0.14 }) }
+            v.write(mut l, 10.0, y + LINE * 0.5, 26.0, Font { size: 12.5 }, "${i + 1}", SOFT, 2)
+            let keyed = c.row_keys[i].len() > 0
+            v.write(mut l, 46.0, y + LINE * 0.5, CARD_W - 64.0 - (if keyed { 100.0 } else { 0.0 }), Font { size: 15.0, bold: here }, c.rows[i], if here { BRIGHT } else { 0xc8cad8 }, 0)
+            if keyed { v.write(mut l, CARD_W - 114.0, y + LINE * 0.5, 98.0, Font { size: 12.5 }, c.row_keys[i], SOFT, 2) }
+        }
+        if c.hint.len() > 0 { v.write(mut l, 14.0, HEAD + n.to_f32() * LINE + 18.0, CARD_W - 28.0, Font { size: 12.5 }, c.hint, SOFT, 1) }
+    }
+
+    if v.dc == 0 { v.dc = loudmouth.win.Win.compatible_dc(0) }
+    let bits: u64 = 0
+    let bitmap = loudmouth.win.Win.dib_section(0, loudmouth.win.BitmapInfo { w: w.to_i32(), h: -(h.to_i32()) }, 0, mut bits, 0, 0)
+    if bitmap == 0 { return }
+    let _ = loudmouth.win.Win.select(v.dc, bitmap)
+    if v.bitmap != 0 { let _ = loudmouth.win.Win.delete_object(v.bitmap) }
+    v.bitmap = bitmap
+    v.bits = bits
+    let _ = loudmouth.win.Win.poke_pixels(bits, v.canvas.px, (w * h * 4).to_u64())
+
+    let m = loudmouth.win.MonitorInfo {}
+    let _ = loudmouth.win.Win.monitor_info(loudmouth.win.Win.monitor_of(loudmouth.win.Win.foreground(), 1), mut m)
+    let (x, y) = corner_place(corner, m.monitor, w.to_i32(), h.to_i32(), (22.0 * scale).to_i32())
+    let place: Vec<u32> = [x.to_u32(), y.to_u32()]
+    v.present(loudmouth.win.Win.addr32(place, 0, 0), 255)
+    loudmouth.win.keep(place)
+    // shown without taking the focus, and above everything
+    let _ = loudmouth.win.Win.show(v.hwnd, 8)
+    let _ = loudmouth.win.Win.set_pos(v.hwnd, -1, 0, 0, 0, 0, 0x13)
+    v.shown = true
+    v.hide_at = if c.stay > 0 { now + c.stay } else { 0 }
+}
+
+fn CardView.present(v: CardView, place: u64, alpha: u8) needs { loudmouth.win.Win } {
+    let _ = loudmouth.win.Win.layered(v.hwnd, 0, place, [v.canvas.w.to_i32(), v.canvas.h.to_i32()], v.dc, [0, 0], 0, [0, 0, alpha, 1], 2)
+}
+
+pub fn CardView.hide(mut v: CardView) needs { loudmouth.win.Win } {
+    if v.shown { let _ = loudmouth.win.Win.show(v.hwnd, 0) }
+    v.shown = false
+}
+
+/// Fades the card out when its time is up. Answers in how many milliseconds to look again.
+pub fn CardView.tick(mut v: CardView, now: u64) -> u64 needs { loudmouth.win.Win } {
+    if !v.shown || v.hide_at == 0 { return 1000 }
+    if now < v.hide_at { return v.hide_at - now }
+    let gone = now - v.hide_at
+    if gone >= FADE_MS {
+        v.hide()
+        return 1000
+    }
+    v.present(0, (255 - gone * 255 / FADE_MS).to_u8())
+    15
+}

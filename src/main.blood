@@ -1,0 +1,412 @@
+/// Loudmouth: a soundboard and voice changer that talks through your microphone.
+///
+/// It mixes your real microphone with sound clips and sends the result into a virtual audio cable
+/// (VB-Audio "CABLE Input"). Discord, games and meeting apps then use "CABLE Output (VB-Audio
+/// Virtual Cable)" as their microphone and hear both. Hotkeys work while a game has the focus.
+///
+/// The threads: this one holds the app's state and draws it; one owns the windows and hotkeys;
+/// one does all the audio; and two read and save files.
+namespace loudmouth
+
+const VERSION: str = "3.0.0"
+/// Which messages are button presses: each gets a frame of its own, so none is missed.
+fn is_button(m: u32) -> bool { m == 0x8201 || m == 0x8202 || m == 0x8204 || m == 0x8203 }
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } { provide { loudmouth.win.Win, loudmouth.win.Com, std.tasks.PoolTasks, std.sys.Host } {
+        if loudmouth.win.has_argument(loudmouth.win.START_MENU_FLAG) { return loudmouth.win.add_to_start_menu().to_u8() }
+        // Blood gives background work as many threads as the PC has cores, and counts one that is
+        // waiting for Windows as busy. Ours all wait for Windows. The release build's startup code
+        // asks for enough; a build without it starts over with the number set.
+        if std.tasks.Tasks.width() < 6 && loudmouth.win.env("BLOOD_THREADS").len() == 0 {
+            let _ = loudmouth.win.Win.set_env(loudmouth.win.wide("BLOOD_THREADS"), loudmouth.win.wide("16"))
+            loudmouth.win.start_self(if loudmouth.win.has_argument("--minimized") { "--minimized" } else { "" })
+            return 0
+        }
+        if !loudmouth.win.claim_single_instance() { return 0 }
+        let _ = loudmouth.win.Win.dpi_awareness(-4)
+        loudmouth.win.set_app_id()
+        let _ = loudmouth.win.Win.com_init(0, 0)
+        // makes this thread's message queue
+        let m = loudmouth.win.Msg {}
+        let _ = loudmouth.win.Win.peek_message(mut m, 0, 0, 0, 0)
+        let tid = loudmouth.win.Win.thread_id()
+
+        // next to the program: the sounds, the settings and the log
+        let dir = loudmouth.win.env("LOUDMOUTH_DIR")
+        if dir.len() == 0 { dir = loudmouth.app.folder_of(loudmouth.win.exe_path()) }
+        let app = loudmouth.app.App { dir, voices: loudmouth.voice.all_voices() }
+        app.now = loudmouth.win.Win.ticks()
+        app.note("Loudmouth $VERSION (Blood) starting in ${app.dir}")
+        let crash_file = "${app.dir}\\crash.txt"
+        if loudmouth.win.read_all(crash_file) is .Some(b) { if b.len() > 0 { app.note("last time, Loudmouth crashed: ${loudmouth.app.text_of(b)}") } }
+        let crash = loudmouth.win.catch_crashes(crash_file)
+        let _ = loudmouth.win.Win.make_dir(loudmouth.win.wide(app.sounds_dir()), 0)
+        if loudmouth.win.read_all("${app.dir}\\config.json") is .Some(bytes) {
+            if loudmouth.app.read_config(loudmouth.app.text_of(bytes)) is .Some(c) { app.cfg = c } else {
+                // never overwrite settings that can't be read: put them aside
+                let _ = loudmouth.win.rename("${app.dir}\\config.json", loudmouth.win.unique_path("${app.dir}\\config (unreadable).json"))
+                app.note("the settings file couldn't be understood, so it was put aside")
+            }
+        }
+        app.autostart = loudmouth.win.autostart_enabled()
+        // it may still point at an older copy, or at a folder the program was moved from
+        if app.autostart { let _ = loudmouth.win.set_autostart(true) }
+        app.jobs.push(.StartMenu)
+
+        let hub = loudmouth.audio.Hub.new(loudmouth.win.Win.event(0, 0, 0, 0), tid)
+        let mail = std.sync.Mutex.new<loudmouth.audio.Mail>(loudmouth.audio.Mail {})
+        let work = std.sync.Mutex.new<loudmouth.app.Work>(loudmouth.app.Work {})
+        let work_wake = loudmouth.win.Win.event(0, 0, 0, 0)
+        let open = opening(app.cfg.geometry)
+        scope {
+            let window = fork { loudmouth.win.window_thread(tid, open) }
+            let audio = fork { loudmouth.audio.audio_thread(hub, mail) }
+            let worker1 = fork { loudmouth.app.worker(work, work_wake, tid) }
+            let worker2 = fork { loudmouth.app.worker(work, work_wake, tid) }
+            run(mut app, hub, mail, work, work_wake)
+            hub.ask(mail, .Quit)
+            work.with { mut w => w.stop = true }
+            let _ = loudmouth.win.Win.set_event(work_wake)
+            let _ = loudmouth.win.Win.post(app.hwnd, loudmouth.win.DO_CLOSE, 0, 0)
+            std.tasks.Task.join_ok(move window)
+            std.tasks.Task.join_ok(move audio)
+            std.tasks.Task.join_ok(move worker1)
+            std.tasks.Task.join_ok(move worker2)
+        }
+        let _ = mail.into_inner()
+        let _ = work.into_inner()
+        loudmouth.win.no_crash(crash, crash_file)
+    } }
+    0
+}
+
+/// Where the window opens: as it was left, if that is still on a screen.
+fn opening(geometry: str) -> loudmouth.win.Opening needs { loudmouth.win.Win } {
+    let dpi = loudmouth.win.Win.system_dpi()
+    let scale = dpi.to_f32() / 96.0
+    let o = loudmouth.win.Opening {
+        x: -2147483648, y: -2147483648, w: (1080.0 * scale).to_i32(), h: (860.0 * scale).to_i32()
+        min_w: (800.0 * scale).to_i32(), min_h: (600.0 * scale).to_i32(), minimized: loudmouth.win.has_argument("--minimized")
+    }
+    if loudmouth.app.read_geometry(geometry) is .Some(g) {
+        o.w = std.num.clamp(g.w, 400, 10000).to_i32()
+        o.h = std.num.clamp(g.h, 300, 10000).to_i32()
+        if g.placed {
+            // somewhere it can be grabbed: part of its title bar must be on a screen
+            let bar = loudmouth.win.Rect { left: g.x.to_i32() + 40, top: g.y.to_i32() + 4, right: g.x.to_i32() + o.w - 40, bottom: g.y.to_i32() + 30 }
+            if loudmouth.win.Win.monitor_at(bar, 0) != 0 {
+                o.x = g.x.to_i32()
+                o.y = g.y.to_i32()
+            }
+        }
+    }
+    // the saved size is the inside; the window also has a frame
+    let r = loudmouth.win.Rect { right: o.w, bottom: o.h }
+    let _ = loudmouth.win.Win.adjust_rect(mut r, 0x00CF0000, 0, 0, dpi)
+    o.w = std.num.max(r.right - r.left, o.min_w)
+    o.h = std.num.max(r.bottom - r.top, o.min_h)
+    o
+}
+
+fn low_word(v: i64) -> i32 {
+    let x = (v & 0xFFFF).to_i32()
+    if x >= 32768 { x - 65536 } else { x }
+}
+
+/// The app itself, until it is closed.
+fn run(mut a: loudmouth.app.App, hub: loudmouth.audio.Hub, mail: std.sync.Mutex<loudmouth.audio.Mail>, work: std.sync.Mutex<loudmouth.app.Work>, work_wake: u64) needs { loudmouth.win.Win, loudmouth.win.Com, std.Unsafe } {
+    let u = loudmouth.ui.Ui.new()
+    let card = loudmouth.ui.CardView {}
+    let bound: Vec<(loudmouth.app.Hotkey, loudmouth.app.Target)> = []
+    let more = false
+    let drawn_at: u64 = 0
+    let cursor: u64 = 0
+    let taken: Vec<str> = []
+    let dpi: u32 = 96
+    // a note in the log of what the microphone sends in its first seconds
+    let listening: u64 = 0
+    let loudest: f32 = 0.0
+    let mic_format: str = ""
+    let heard: u64 = 0
+    let hushed: u64 = 0
+    a.reload()
+    a.find_devices()
+
+    while !a.quit {
+        let up = a.hwnd != 0 && loudmouth.win.Win.iconic(a.hwnd) == 0
+        let front = up && loudmouth.win.Win.foreground() == a.hwnd
+        // often enough for the meter to look alive; less so behind a game; hardly at all minimized
+        let pace: u64 = if !up { 500 } else if u.lively { 16 } else if front { 33 } else { 100 }
+        let wait = std.num.min(pace.saturating_sub(loudmouth.win.Win.ticks() - drawn_at), card.tick(loudmouth.win.Win.ticks()))
+        if !more { let _ = loudmouth.win.Win.wait_msgs(0, 0, 0, std.num.max(wait, 1).to_u32(), 0x04FF) }
+
+        let stir = false
+        more = false
+        let m = loudmouth.win.Msg {}
+        while loudmouth.win.Win.peek_message(mut m, 0, 0, 0, 1) != 0 {
+            if m.hwnd != 0 {
+                let _ = loudmouth.win.Win.dispatch(m)
+                continue
+            }
+            if message(mut a, mut u, mut card, m, bound, mut taken) { stir = true }
+            if is_button(m.message) {
+                more = true
+                break
+            }
+        }
+
+        a.now = loudmouth.win.Win.ticks()
+        u.now = a.now
+        for r in loudmouth.audio.take_reports(mail) {
+            stir = true
+            match r {
+                .Opened { mic, out, mon, problems, format } => {
+                    if mic {
+                        listening = a.now + 5000
+                        loudest = 0.0
+                        mic_format = format.clone()
+                        heard = hub.heard.load(.Relaxed)
+                        hushed = hub.hushed.load(.Relaxed)
+                    }
+                    a.audio_opened(mic, out, mon, problems)
+                    for p in problems { a.note(p) }
+                    if out && a.cfg.take_over_mic && loudmouth.audio.is_cable_input(a.out) {
+                        a.take_over_mic()
+                        if problems.len() == 0 && a.live { a.calm_status() }
+                    }
+                }
+                .Lost { why } => {
+                    a.audio_lost(why)
+                    a.note(why)
+                }
+            }
+        }
+        let finished = work.with { mut w =>
+            let d: Vec<loudmouth.app.Done> = []
+            std.mem.swap(mut w.done, mut d)
+            d
+        }
+        for d in move finished {
+            a.work_done(move d)
+            stir = true
+        }
+        if taken.len() > 0 {
+            let names: str = ""
+            for t in taken {
+                if names.len() > 0 { names.push(", ") }
+                names.push(t)
+            }
+            a.say("Another program already uses $names: pick a different key.", loudmouth.ui.WARN, 7000)
+            taken.clear()
+        }
+
+        // what the last frame (or a hotkey) asked for
+        if a.look_again {
+            a.look_again = false
+            a.find_devices()
+            a.say("Devices refreshed.", loudmouth.ui.GOOD, 2500)
+        }
+        if a.reopen {
+            a.reopen = false
+            a.start_audio()
+        }
+        if a.give_back_mic {
+            a.give_back_mic = false
+            a.release_mic()
+            if a.live { a.calm_status() }
+        }
+        if a.new_hotkeys && a.hwnd != 0 {
+            a.new_hotkeys = false
+            let _ = loudmouth.win.Win.post(a.hwnd, loudmouth.win.DO_CLEAR_HOTKEYS, bound.len(), 0)
+            bound = a.hotkeys()
+            for i in 0..bound.len() { let _ = loudmouth.win.Win.post(a.hwnd, loudmouth.win.DO_HOTKEY, i + 1, bound[i].0.mods.to_i64() | (bound[i].0.vk.to_i64() << 16)) }
+        }
+        if a.new_voice {
+            a.new_voice = false
+            hub.set_voice(mail, a.cfg.voice.enabled, a.cfg.voice.params(a.voices))
+        }
+        hub.mic_gain.store((a.cfg.mic_volume.to_f32() / 100.0).to_bits(), .Relaxed)
+        hub.sfx_gain.store((a.cfg.sfx_volume.to_f32() / 100.0).to_bits(), .Relaxed)
+        hub.mon_gain.store((a.cfg.mon_volume.to_f32() / 100.0).to_bits(), .Relaxed)
+        hub.mic_on.store(a.cfg.mic_on, .Relaxed)
+        hub.mon_on.store(a.cfg.monitor_on, .Relaxed)
+        hub.hear.store(a.cfg.voice.hear, .Relaxed)
+        if a.asks.len() > 0 {
+            let asks: Vec<loudmouth.audio.Command> = []
+            std.mem.swap(mut a.asks, mut asks)
+            for c in move asks { hub.ask(mail, move c) }
+        }
+        if a.jobs.len() > 0 {
+            let jobs: Vec<loudmouth.app.Job> = []
+            std.mem.swap(mut a.jobs, mut jobs)
+            work.with { mut w => for j in move jobs { w.jobs.push(move j) } }
+            let _ = loudmouth.win.Win.set_event(work_wake)
+        }
+        if a.pick is .Some(kind) {
+            a.pick = .None
+            let _ = loudmouth.win.Win.post(a.hwnd, loudmouth.win.DO_PICK_FILES, kind, 0)
+        }
+        if a.hide_card {
+            a.hide_card = false
+            card.hide()
+        }
+        if a.card is .Some(c) {
+            card.show(mut u.letters, c, a.cfg.overlay_corner, a.now)
+            a.card = .None
+        }
+        if a.minimize {
+            a.minimize = false
+            let _ = loudmouth.win.Win.show(a.hwnd, 6)
+        }
+        if a.save_at > 0 && a.now >= a.save_at { a.save_now() }
+        if a.toast is .Some(t) {
+            if a.now >= t.until {
+                a.toast = .None
+                stir = true
+            }
+        }
+
+        if !up || a.quit || (!stir && !more && a.now - drawn_at < pace) { continue }
+        a.flashes.retain { f => f.until > a.now }
+        a.preview = hub.preview.load(.Relaxed)
+        mail.with { mut p => a.playing = p.playing.clone() }
+        let raw_peak = std.f32.from_bits(hub.peak.swap(0, .Relaxed))
+        loudest = std.f32.max(loudest, raw_peak)
+        if listening > 0 && a.now >= listening {
+            listening = 0
+            let got = hub.heard.load(.Relaxed) - heard
+            let quiet = hub.hushed.load(.Relaxed) - hushed
+            let level = if loudest <= 0.0 { "complete silence" } else { "loudest ${std.f32.round(20.0 * std.f32.log10(loudest)).to_i32()} dB" }
+            a.note("microphone check ($mic_format): $got frames in 5 seconds, $quiet marked silent, $level")
+        }
+        let peak = raw_peak * (if a.cfg.mic_on { a.cfg.mic_volume.to_f32() / 100.0 } else { 0.0 })
+        a.meter = std.f32.max(if peak <= 0.0001 { 0.0 } else { std.f32.clamp((20.0 * std.f32.log10(peak) + 60.0) / 60.0, 0.0, 1.0) }, a.meter - 0.06)
+
+        if front {
+            u.ctrl = loudmouth.win.Win.key_state(0x11) < 0
+            u.shift = loudmouth.win.Win.key_state(0x10) < 0
+        }
+        let r = loudmouth.win.Rect {}
+        let _ = loudmouth.win.Win.client_rect(a.hwnd, mut r)
+        if r.right <= 0 || r.bottom <= 0 { continue }
+        dpi = loudmouth.win.Win.window_dpi(a.hwnd)
+        u.begin(r.right.to_i64(), r.bottom.to_i64(), std.f32.max(dpi.to_f32() / 96.0, 0.75))
+        loudmouth.ui.draw(mut a, mut u)
+        u.end()
+        if a.playing.len() > 0 { u.lively = true }
+        drawn_at = a.now
+        let dc = loudmouth.win.Win.get_dc(a.hwnd)
+        let _ = loudmouth.win.Win.set_dibits(dc, 0, 0, r.right.to_u32(), r.bottom.to_u32(), 0, 0, 0, r.bottom.to_u32(), u.canvas.px, loudmouth.win.BitmapInfo { w: r.right, h: -r.bottom }, 0)
+        let _ = loudmouth.win.Win.release_dc(a.hwnd, dc)
+        if u.cursor != cursor {
+            cursor = u.cursor
+            let _ = loudmouth.win.Win.post(a.hwnd, loudmouth.win.DO_CURSOR, loudmouth.win.Win.cursor(0, cursor), if u.mx >= 0.0 { 1 } else { 0 })
+        }
+    }
+    goodbye(mut a, dpi)
+}
+
+/// Remembers the window's place, and gives the microphone back.
+fn goodbye(mut a: loudmouth.app.App, dpi: u32) needs { loudmouth.win.Win, loudmouth.win.Com, std.Unsafe } {
+    let r = loudmouth.win.Rect {}
+    let inside = loudmouth.win.Rect {}
+    if a.hwnd != 0 && loudmouth.win.Win.iconic(a.hwnd) == 0 && loudmouth.win.Win.zoomed(a.hwnd) == 0 && loudmouth.win.Win.window_rect(a.hwnd, mut r) != 0 && loudmouth.win.Win.client_rect(a.hwnd, mut inside) != 0 {
+        a.cfg.geometry = "${inside.right}x${inside.bottom}+${r.left}+${r.top}"
+    }
+    if a.mic_taken { a.release_mic() }
+    a.save_now()
+    a.note("closed")
+}
+
+/// Deals with one message; answers whether the screen should be drawn again.
+fn message(mut a: loudmouth.app.App, mut u: loudmouth.ui.Ui, mut card: loudmouth.ui.CardView, m: loudmouth.win.Msg, bound: [(loudmouth.app.Hotkey, loudmouth.app.Target)], mut taken: Vec<str>) -> bool needs { loudmouth.win.Win, loudmouth.win.Com, std.Unsafe } {
+    let scale = u.canvas.scale
+    match m.message {
+        loudmouth.win.GOT_WINDOWS => {
+            a.hwnd = m.wparam
+            card.hwnd = m.lparam.to_u64()
+            a.new_hotkeys = true
+            if a.hwnd == 0 { a.quit = true }
+        }
+        loudmouth.win.HOTKEY_TAKEN => if m.wparam > 0 && m.wparam <= bound.len() { taken.push(loudmouth.win.hotkey_text(bound[m.wparam - 1].0)) }
+        loudmouth.win.FILES_PICKED => {
+            let files = loudmouth.win.picked_files(m.wparam)
+            if files.len() > 0 {
+                if m.lparam == 0 { a.jobs.push(.Add { paths: files, dir: a.sounds_dir() }) } else {
+                    for f in files { a.songs.push(f.clone()) }
+                    a.next_song()
+                }
+            }
+        }
+        loudmouth.win.NEWS => {}
+        // a hotkey
+        0x8312 => if m.wparam > 0 && m.wparam <= bound.len() { a.pressed(bound[m.wparam - 1].1) }
+        // files dropped on the window
+        0x8233 => {
+            let files = loudmouth.win.dropped_files(m.wparam)
+            a.say("Adding…", loudmouth.ui.TEXT, 3000)
+            a.jobs.push(.Add { paths: files, dir: a.sounds_dir() })
+        }
+        // the close button
+        0x8010 => {
+            let editing = a.dialog is .Crop
+            if !a.out_open || (a.dialog is .Close) { a.quit = true } else if !editing || !a.crop.saving {
+                a.popup = .Nothing
+                a.dialog = .Close
+                u.list = .None
+            }
+        }
+        // Windows is shutting down
+        0x8016 => {
+            a.now = loudmouth.win.Win.ticks()
+            goodbye(mut a, 96)
+            loudmouth.win.shutdown_done(a.hwnd)
+        }
+        0x8200 | 0x8201 | 0x8202 | 0x8204 => {
+            u.mx = low_word(m.lparam).to_f32() / scale
+            u.my = low_word(m.lparam >> 16).to_f32() / scale
+            if m.message == 0x8201 {
+                u.down = true
+                u.pressed = true
+            }
+            if m.message == 0x8202 {
+                u.released = u.down
+                u.down = false
+            }
+            if m.message == 0x8204 { u.right = true }
+        }
+        0x820A => {
+            u.wheel += low_word((m.wparam >> 16).to_i64()).to_f32() / 120.0
+            u.ctrl = (m.wparam & 8) != 0
+            u.shift = (m.wparam & 4) != 0
+        }
+        // the mouse left
+        0x82A3 => if !u.down {
+            u.mx = -1000.0
+            u.my = -1000.0
+        }
+        0x8100 => {
+            u.ctrl = loudmouth.win.Win.key_state(0x11) < 0
+            u.shift = loudmouth.win.Win.key_state(0x10) < 0
+            if u.ctrl && m.wparam == 0x56 { u.paste = loudmouth.win.clipboard_text(a.hwnd) } else { u.keys.push(m.wparam.to_u32()) }
+        }
+        0x8102 => {
+            // characters beyond the basic ones come in two halves
+            let c = m.wparam.to_u32()
+            if c >= 0xDC00 && c < 0xE000 && u.half > 0 {
+                u.typed.push(0x10000 + ((u.half - 0xD800) << 10) + (c - 0xDC00))
+                u.half = 0
+            } else if c >= 0xD800 && c < 0xDC00 { u.half = c } else { u.typed.push(c) }
+        }
+        // lost the keyboard
+        0x8008 => {
+            u.ctrl = false
+            u.shift = false
+            u.down = false
+            u.active = 0
+        }
+        _ => {}
+    }
+    true
+}

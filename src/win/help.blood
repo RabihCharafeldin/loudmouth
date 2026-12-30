@@ -1,0 +1,211 @@
+/// Friendlier forms of the Windows calls: text, files, folders and COM objects.
+namespace loudmouth.win
+
+/// Keeps a value alive to this point, while Windows still holds its address.
+pub fn keep<T>(_v: T) {}
+
+/// Text the way Windows wants it: UTF-16 with a zero at the end.
+pub fn wide(s: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(s.len() + 1)
+    for c in s.chars() {
+        let u: u32 = c
+        if u >= 0x10000 {
+            let v = u - 0x10000
+            out.push((0xD800 + (v >> 10)).to_u16())
+            out.push((0xDC00 + (v & 0x3FF)).to_u16())
+        } else { out.push(u.to_u16()) }
+    }
+    out.push(0)
+    out
+}
+
+/// UTF-16 back to text, up to the first zero.
+pub fn narrow(w: [u16]) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < w.len() && w[i] != 0 {
+        let u = w[i].to_u32()
+        if u >= 0xD800 && u < 0xDC00 && i + 1 < w.len() && w[i + 1] >= 0xDC00 && w[i + 1] < 0xE000 {
+            u = 0x10000 + ((u - 0xD800) << 10) + (w[i + 1].to_u32() - 0xDC00)
+            i += 1
+        } else if u >= 0xD800 && u < 0xE000 { u = 0xFFFD }
+        loudmouth.app.push_char(mut out, u)
+        i += 1
+    }
+    loudmouth.app.text_of(out)
+}
+
+/// The text at an address Windows gave.
+pub fn text_at(p: u64) -> str needs { Win } {
+    if p == 0 { return "" }
+    let n = Win.wide_len(p).to_u64()
+    let buf: Vec<u16> = Vec.filled(n + 1, 0)
+    let _ = Win.peek16s(mut buf, p, n * 2)
+    narrow(buf)
+}
+
+/// Text from COM's allocator, freed once copied.
+pub fn take_text(p: u64) -> str needs { Win } {
+    let s = text_at(p)
+    if p != 0 { Win.com_free(p) }
+    s
+}
+
+const INVALID: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// A path that also works past 260 characters.
+fn wide_path(path: str) -> Vec<u16> {
+    let b = loudmouth.app.bytes_of(path)
+    if b.len() > 240 && b[0] != 0x5C && b[1] == 0x3A { return wide("\\\\?\\$path") }
+    wide(path)
+}
+
+/// Reads a whole file. `None` when it can't be read.
+pub fn read_all(path: str) -> Option<Vec<u8>> needs { Win } {
+    let h = Win.open_file(wide_path(path), 0x8000_0000, 7, 0, 3, 0x0800_0080, 0)
+    if h == INVALID { return .None }
+    defer { let _ = Win.close(h) }
+    let size: i64 = 0
+    if Win.file_size(h, mut size) == 0 || size < 0 || size > 4_000_000_000 { return .None }
+    let out: Vec<u8> = Vec.with_capacity(size.to_u64())
+    let buf: Vec<u8> = Vec.filled(1 << 20, 0)
+    loop {
+        let got: u32 = 0
+        if Win.read_file(h, mut buf, 1 << 20, mut got, 0) == 0 { return .None }
+        if got == 0 { break }
+        out.push_bytes(buf.view_of()[..got.to_u64()])
+    }
+    .Some(out)
+}
+
+/// Writes a whole file, replacing what was there.
+pub fn write_all(path: str, data: [u8]) -> bool needs { Win } {
+    let h = Win.open_file(wide_path(path), 0x4000_0000, 0, 0, 2, 0x80, 0)
+    if h == INVALID { return false }
+    let at: u64 = 0
+    let ok = true
+    while at < data.len() {
+        let n = std.num.min(data.len() - at, 1 << 24)
+        let done: u32 = 0
+        if Win.write_file(h, data[at..(at + n)], n.to_u32(), mut done, 0) == 0 || done == 0 {
+            ok = false
+            break
+        }
+        at += done.to_u64()
+    }
+    let _ = Win.close(h)
+    ok
+}
+
+/// Writes a file beside its final place and then swaps it in, so it is never half-written.
+pub fn write_safely(path: str, data: [u8]) -> bool needs { Win } {
+    let part = "$path.part"
+    if !write_all(part, data) {
+        let _ = Win.delete_file(wide_path(part))
+        return false
+    }
+    // a virus scanner can hold the file for a moment, so try a few times
+    for _ in 0..6u64 {
+        if Win.move_file(wide_path(part), wide_path(path), 1 | 8) != 0 { return true }
+        Win.sleep(40)
+    }
+    let _ = Win.delete_file(wide_path(part))
+    false
+}
+
+pub fn exists(path: str) -> bool needs { Win } { Win.attributes(wide_path(path)) != 0xFFFF_FFFF }
+
+pub fn is_folder(path: str) -> bool needs { Win } {
+    let a = Win.attributes(wide_path(path))
+    a != 0xFFFF_FFFF && (a & 16) != 0
+}
+
+pub fn rename(from: str, to: str) -> bool needs { Win } { Win.move_file(wide_path(from), wide_path(to), 0) != 0 }
+pub fn copy(from: str, to: str) -> bool needs { Win } { Win.copy_file(wide_path(from), wide_path(to), 1) != 0 }
+
+/// Sends what Blood says when the program crashes to a file. Answers the file, to close.
+pub fn catch_crashes(path: str) -> u64 needs { Win } {
+    let h = Win.open_file(wide_path(path), 0x4000_0000, 7, 0, 2, 0x80, 0)
+    if h == INVALID { return 0 }
+    let _ = Win.set_std(-12, h)
+    h
+}
+
+/// Nothing crashed: takes the file away again.
+pub fn no_crash(h: u64, path: str) needs { Win } {
+    if h == 0 { return }
+    let _ = Win.set_std(-12, 0)
+    let _ = Win.close(h)
+    let _ = Win.delete_file(wide_path(path))
+}
+
+/// When a file last changed, as a number to compare; 0 when it's gone.
+pub fn changed_at(path: str) -> u64 needs { Win } {
+    let d: [u32; 9] = [0; 9]
+    if Win.attributes_ex(wide_path(path), 0, mut d) == 0 { return 0 }
+    (d[6].to_u64() << 32) | d[5].to_u64()
+}
+
+/// The names of the files in a folder, sorted without regard to case.
+pub fn files_in(dir: str) -> Vec<str> needs { Win } {
+    let out: Vec<str> = []
+    // the structure is 592 bytes; the name starts at byte 44
+    let data: Vec<u16> = Vec.filled(296, 0)
+    let h = Win.find_first(wide_path("$dir\\*"), mut data)
+    if h == INVALID { return out }
+    loop {
+        if (data[0] & 16) == 0 { out.push(narrow(data.view_of()[22..282])) }
+        if Win.find_next(h, mut data) == 0 { break }
+    }
+    let _ = Win.find_close(h)
+    out.sort_by_key { a => loudmouth.app.lower(a) }
+    out
+}
+
+/// `path`, or `name (2).ext`, `name (3).ext`... if it is taken.
+pub fn unique_path(path: str) -> str needs { Win } {
+    if !exists(path) { return path.clone() }
+    let ext = loudmouth.app.extension(path)
+    let stem = path[..(path.len() - ext.len())]
+    for i in 2..10000u64 {
+        let p = "$stem ($i)$ext"
+        if !exists(p) { return p }
+    }
+    path.clone()
+}
+
+pub fn exe_path() -> str needs { Win } {
+    let buf: Vec<u16> = Vec.filled(2048, 0)
+    let _ = Win.exe_path(0, mut buf, 2048)
+    narrow(buf)
+}
+
+pub fn env(name: str) -> str needs { Win } {
+    let buf: Vec<u16> = Vec.filled(2048, 0)
+    if Win.env(wide(name), mut buf, 2048) == 0 { return "" }
+    narrow(buf)
+}
+
+// ------------------------------------------------------------------ COM
+
+/// The address of a COM object's method number `slot`.
+pub fn method(this: u64, slot: u64) -> u64 needs { Win } {
+    let table: u64 = 0
+    let _ = Win.peek64(mut table, this, 8)
+    let f: u64 = 0
+    let _ = Win.peek64(mut f, table + slot * 8, 8)
+    f
+}
+
+pub fn release(this: u64) needs { Win, Com, std.Unsafe } { if this != 0 { let _ = Com.call0(method(this, 2), this) } }
+
+/// An error number as Windows writes it, such as 0x88890004.
+pub fn hex(hr: i32) -> str {
+    let v = hr.to_u32()
+    let out: Vec<u8> = [0x30, 0x78]
+    for i in 0..8u32 {
+        let d = (v >> (28 - 4 * i)) & 15
+        out.push((if d < 10 { 0x30 + d } else { 0x37 + d }).to_u8())
+    }
+    loudmouth.app.text_of(out)
+}

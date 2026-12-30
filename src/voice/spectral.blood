@@ -1,0 +1,179 @@
+/// Effects that work on the voice's spectrum: the robot and the whisper.
+///
+/// Every `HOP` samples the last `N` samples are analysed with an FFT. The robot then rebuilds
+/// the sound from that spectrum with every phase set to zero, one grain per robot "period", which
+/// turns any voice into a flat buzz at a fixed pitch. The whisper rebuilds it with random phases,
+/// which keeps the words but removes the pitch, like breathing them.
+namespace loudmouth.voice
+
+/// FFT size: about 21 ms at 48 kHz. It is also the delay between a sound going in and its effect
+/// coming out.
+pub const N: u64 = 1024
+const HALF: u64 = 512
+/// Samples between analyses.
+const HOP: u64 = 256
+
+/// A radix-2 FFT of `N` points.
+struct Fft { re: Vec<f32>, im: Vec<f32>, cos: Vec<f32>, sin: Vec<f32>, swap: Vec<u64> }
+
+fn Fft.new() -> Fft {
+    let cos: Vec<f32> = []
+    let sin: Vec<f32> = []
+    for i in 0..HALF {
+        let a = TAU * i.to_f32() / N.to_f32()
+        cos.push(std.f32.cos(a))
+        sin.push(-std.f32.sin(a))
+    }
+    let swap: Vec<u64> = []
+    for i in 0..N {
+        let r: u64 = 0
+        let x = i
+        for _ in 0..10u64 {
+            r = (r << 1) | (x & 1)
+            x >>= 1
+        }
+        swap.push(r)
+    }
+    Fft { re: Vec.filled(N, 0.0), im: Vec.filled(N, 0.0), cos, sin, swap }
+}
+
+/// Transforms `re`/`im` in place (forward; for real symmetric input it is its own inverse).
+fn Fft.run(mut f: Fft) {
+    for i in 0..N {
+        let j = f.swap[i]
+        if i < j {
+            let r = f.re[i]
+            f.re[i] = f.re[j]
+            f.re[j] = r
+            let m = f.im[i]
+            f.im[i] = f.im[j]
+            f.im[j] = m
+        }
+    }
+    let half: u64 = 1
+    while half < N {
+        let stride = HALF / half
+        let start: u64 = 0
+        while start < N {
+            for k in 0..half {
+                let c = f.cos[k * stride]
+                let s = f.sin[k * stride]
+                let a = start + k
+                let b = a + half
+                let xr = f.re[b] * c - f.im[b] * s
+                let xi = f.re[b] * s + f.im[b] * c
+                f.re[b] = f.re[a] - xr
+                f.im[b] = f.im[a] - xi
+                f.re[a] += xr
+                f.im[a] += xi
+            }
+            start += 2 * half
+        }
+        half *= 2
+    }
+}
+
+pub struct Spectral {
+    fft: Fft
+    window: Vec<f32>
+    input: Vec<f32>
+    in_pos: u64 = 0
+    since: u64 = 0
+    mags: Vec<f32>
+    out: Vec<f32>
+    out_pos: u64 = 0
+    until_pulse: f32 = 0.0
+    rng: Noise
+}
+
+pub fn Spectral.new() -> Spectral {
+    let window: Vec<f32> = []
+    for i in 0..N { window.push(0.5 - 0.5 * std.f32.cos(TAU * i.to_f32() / N.to_f32())) }
+    Spectral {
+        fft: Fft.new(), window, input: Vec.filled(N, 0.0), mags: Vec.filled(HALF + 1, 0.0)
+        out: Vec.filled(2 * N, 0.0), rng: Noise.new(0x5eed_1234)
+    }
+}
+
+/// Remembers audio without playing it, so the first spectrum after a switch is a real one.
+pub fn Spectral.feed(mut s: Spectral, x: f32) {
+    s.input[s.in_pos] = x
+    s.in_pos = (s.in_pos + 1) % N
+}
+
+/// `pulse` is the robot's samples between pulses; 0 whispers instead.
+pub fn Spectral.process(mut s: Spectral, x: f32, pulse: f32) -> f32 {
+    s.input[s.in_pos] = x
+    s.in_pos = (s.in_pos + 1) % N
+    s.since += 1
+    if s.since >= HOP {
+        s.since = 0
+        s.analyse()
+        // Hann in and out at 75 % overlap, uncorrelated grains: power gain 0.5625.
+        if pulse <= 0.0 { s.grain(false, 1.0 / 0.75) }
+    }
+    if pulse > 0.0 {
+        s.until_pulse -= 1.0
+        if s.until_pulse <= 0.0 {
+            s.until_pulse += std.f32.max(pulse, 16.0)
+            // one pulse per period carries the frame's energy (Hann power is 0.375)
+            s.grain(true, std.f32.sqrt(pulse / (0.375 * N.to_f32())))
+        }
+    }
+    let i = s.out_pos
+    let y = s.out[i]
+    s.out[i] = 0.0
+    s.out_pos = (i + 1) % (2 * N)
+    y
+}
+
+fn Spectral.analyse(mut s: Spectral) {
+    for i in 0..N {
+        s.fft.re[i] = s.input[(s.in_pos + i) % N] * s.window[i]
+        s.fft.im[i] = 0.0
+    }
+    s.fft.run()
+    // no DC: all-positive pulses would otherwise push the whole signal off centre
+    s.mags[0] = 0.0
+    for k in 1..(HALF + 1) {
+        let r = s.fft.re[k]
+        let m = s.fft.im[k]
+        s.mags[k] = std.f32.sqrt(r * r + m * m)
+    }
+}
+
+/// Adds one grain built from the latest spectrum to the output.
+fn Spectral.grain(mut s: Spectral, zero_phase: bool, scale: f32) {
+    s.fft.re[0] = 0.0
+    s.fft.im[0] = 0.0
+    s.fft.re[HALF] = s.mags[HALF]
+    s.fft.im[HALF] = 0.0
+    for k in 1..HALF {
+        let m = s.mags[k]
+        let r = m
+        let i: f32 = 0.0
+        if !zero_phase {
+            let a = s.rng.sample() * PI
+            r = m * std.f32.cos(a)
+            i = m * std.f32.sin(a)
+        }
+        s.fft.re[k] = r
+        s.fft.im[k] = i
+        s.fft.re[N - k] = r
+        s.fft.im[N - k] = -i
+    }
+    s.fft.run()
+    let gain = scale / N.to_f32()
+    for i in 0..N {
+        // a zero-phase grain peaks at sample 0; centre it under the window
+        let from = if zero_phase { (i + HALF) % N } else { i }
+        s.out[(s.out_pos + i) % (2 * N)] += s.fft.re[from] * s.window[i] * gain
+    }
+}
+
+pub fn Spectral.clear(mut s: Spectral) {
+    zero(mut s.out)
+    zero(mut s.mags)
+    s.since = 0
+    s.until_pulse = 0.0
+}

@@ -1,0 +1,63 @@
+namespace loudmouth.app
+
+const OLD: str = "{\n  \"mic_device\": \"Headset Microphone (HyperX Virtual Surround Sound)\",\n  \"mic_volume\": 100, \"sfx_volume\": 200, \"mon_volume\": 60,\n  \"mic_on\": true, \"stop_hotkey\": {\"mods\": 2, \"vk\": 96}, \"geometry\": \"1080x860+455+74\",\n  \"sounds\": { \"Airhorn.wav\": {\"hotkey\": {\"mods\": 2, \"vk\": 103}, \"volume\": 100}, \"Nasheed \\ud835\\udd4a.wav\": {\"hotkey\": null, \"volume\": 150} },\n  \"voice\": {\"enabled\": false, \"preset\": \"echo\", \"tweaks\": {\"fairy\": {\"pitch\": 0, \"effects\": 95}}, \"custom\": {\"pitch\": -3, \"robot\": 31}},\n  \"future_setting\": [1, 2.5e3, {\"a\": null}]\n}"
+
+test "reads the settings file every version wrote, and keeps unknown keys" {
+    let .Some(c) = read_config(OLD) else {
+        assert false
+        return
+    }
+    assert c.sfx_volume == 200 && c.mon_volume == 60 && c.monitor_on
+    assert c.stop_hotkey == .Some(Hotkey { mods: 2, vk: 96 })
+    assert c.sounds[0].hotkey == .Some(Hotkey { mods: 2, vk: 103 })
+    assert c.sounds[1].file == "Nasheed 𝕊.wav" && c.sounds[1].volume == 150 && c.sounds[1].hotkey.is_none()
+    assert c.voice.preset == "echo" && c.voice.tweak("fairy").effects == 95 && c.voice.tweak("fairy").size == 0
+    assert c.voice.custom[3] == 31 && c.voice.custom[1] == 0
+    assert c.take_over_mic && c.overlay_on && c.overlay_corner == Corner.TopRight
+    c.overlay_corner = .BottomLeft
+    c.voice_favorites = ["demon", "robot"]
+    c.voice_hotkeys.push(VoiceKey { id: "demon", hotkey: Hotkey { mods: 2, vk: 49 } })
+    c.real_mic = "{0.0.1.00000000}.{abc}"
+    let text = c.text()
+    let .Some(back) = read_config(text) else {
+        assert false
+        return
+    }
+    assert back.text() == text
+    assert back.extra.len() == 1 && back.extra[0].name == "future_setting"
+    assert text.contains("2.5e3") && text.contains("Nasheed 𝕊.wav")
+    assert back.overlay_corner == Corner.BottomLeft && back.voice_favorites == ["demon", "robot"]
+    assert back.voice_hotkeys[0].hotkey.vk == 49
+}
+
+test "a missing or broken file" {
+    assert read_config("{oops").is_none()
+    assert read_config("").is_none()
+    let .Some(c) = read_config("{}") else {
+        assert false
+        return
+    }
+    assert c.mic_volume == 100 && c.sfx_volume == 70 && c.mon_volume == 50 && c.mic_on && c.monitor_on
+    assert !c.voice.enabled && c.voice.preset == "robot"
+}
+
+test "window positions" {
+    assert read_geometry("1080x860+455+74") == .Some(Geometry { w: 1080, h: 860, placed: true, x: 455, y: 74 })
+    assert read_geometry("900x700+-1200+30") == .Some(Geometry { w: 900, h: 700, placed: true, x: -1200, y: 30 })
+    assert read_geometry("1080x860") == .Some(Geometry { w: 1080, h: 860 })
+    assert read_geometry("").is_none()
+}
+
+test "names" {
+    assert clean_name("  my: clip?  ") == "my clip"
+    assert display_name("Airhorn.wav") == "Airhorn" && display_name("Song (clip).ogg") == "Song (clip)"
+    assert display_name("no dot") == "no dot" && display_name("LeE.7 (128k).wav") == "LeE.7 (128k)"
+    assert extension("a.b.MP3") == ".MP3" && extension("none") == ""
+    assert file_name("C:\\music\\شو هالأيام.ogg") == "شو هالأيام.ogg" && folder_of("C:\\music\\a.ogg") == "C:\\music"
+    assert is_audio_file("x/B.MP3") && !is_audio_file("clip.wav.part") && !is_audio_file("notes.txt")
+    assert sound_key("Airhorn.wav") == sound_key("AIRHORN.WAV") && sound_key("a.wav") != sound_key("b.wav")
+    // zlib.crc32(b"airhorn.wav") % 10, as in the first version
+    assert tile_color_index("Airhorn.wav") == 4
+    assert key_name(0x67) == "Num 7" && key_name(0x41) == "A" && key_name(0x7B) == "F12" && mods_text(6) == "Ctrl+Shift"
+    assert is_modifier(0xA4) && !is_modifier(0x41)
+}

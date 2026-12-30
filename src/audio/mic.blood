@@ -1,0 +1,193 @@
+/// Carries microphone audio to the outputs: the virtual mic, and the headphones when you want to
+/// hear yourself. The voice changer runs on the way.
+///
+/// The devices run on separate clocks and Windows hands audio over in 10 ms blocks that arrive
+/// a little early or late, more so while a game keeps the CPU busy. So each hand-off keeps a
+/// small reserve of audio and, instead of ever cutting or skipping, plays a hair faster or slower
+/// (a few thousandths, far too little to hear) to keep that reserve steady. If the mic does fall
+/// silent for a moment the voice fades out and back in rather than clicking, and the reserve
+/// grows a little so it doesn't happen again.
+namespace loudmouth.audio
+
+/// The reserve a hand-off starts with: 15 ms of mic audio.
+const RESERVE: f32 = 720.0
+/// The reserve grows by this much each time the mic runs dry, up to `MAX_RESERVE`.
+const RESERVE_STEP: f32 = 240.0
+const MAX_RESERVE: f32 = 2880.0
+/// After this long without running dry the reserve shrinks a step again.
+const CALM_FRAMES: u64 = 4_320_000
+/// More than this much audio waiting (beyond the reserve) means the output stalled: skip ahead.
+const BACKLOG: u64 = 9600
+/// The most the playback speed is bent to follow the mic's clock.
+const MAX_BEND: f32 = 0.004
+/// 2 ms fades.
+const TAP_FADE: f32 = 0.010416667
+
+/// A queue of up to a second of samples.
+pub struct Queue { buf: Vec<f32>, head: u64 = 0, len: u64 = 0 }
+
+pub fn Queue.new() -> Queue { Queue { buf: Vec.filled(SR, 0.0) } }
+
+/// Drops the sample when the queue is full: nobody is listening there.
+pub fn Queue.push(mut q: Queue, x: f32) {
+    if q.len < SR {
+        q.buf[(q.head + q.len) % SR] = x
+        q.len += 1
+    }
+}
+
+fn Queue.pop(mut q: Queue) -> Option<f32> {
+    if q.len == 0 { return .None }
+    let x = q.buf[q.head]
+    q.head = (q.head + 1) % SR
+    q.len -= 1
+    .Some(x)
+}
+
+fn Queue.skip(mut q: Queue, n: u64) {
+    let k = std.num.min(n, q.len)
+    q.head = (q.head + k) % SR
+    q.len -= k
+}
+
+/// The input side: turns each block into 48 kHz mono and changes the voice.
+pub struct MicFeed {
+    voice: loudmouth.voice.Chain
+    /// Input samples per output sample.
+    step: f64
+    /// Time of the next output sample, in input samples after `h1`.
+    t: f64 = 0.0
+    /// The last four input samples, newest last.
+    h0: f32 = 0.0, h1: f32 = 0.0, h2: f32 = 0.0, h3: f32 = 0.0
+    /// The loudest sample since somebody last asked.
+    peak: f32 = 0.0
+}
+
+pub fn MicFeed.new(rate: u64) -> MicFeed {
+    MicFeed { voice: loudmouth.voice.Chain.new(SRF), step: rate.to_f64() / SR.to_f64() }
+}
+
+/// Takes one sample of microphone audio at the device's own rate and adds what comes out to
+/// both queues.
+pub fn MicFeed.push(mut m: MicFeed, raw: f32, mut game: Queue, mut ears: Queue) {
+    // a broken driver can hand over NaNs; one of those would poison every filter after it
+    let x: f32 = if std.f32.is_finite(raw) { std.f32.clamp(raw, -4.0, 4.0) } else { 0.0 }
+    m.peak = std.f32.max(m.peak, std.f32.abs(x))
+    if m.step == 1.0 {
+        let y = m.voice.process(x)
+        game.push(y)
+        ears.push(y)
+        return
+    }
+    m.h0 = m.h1
+    m.h1 = m.h2
+    m.h2 = m.h3
+    m.h3 = x
+    // a smooth curve between the two middle samples
+    while m.t < 1.0 {
+        let y = m.voice.process(loudmouth.voice.hermite(m.h0, m.h1, m.h2, m.h3, m.t.to_f32()))
+        game.push(y)
+        ears.push(y)
+        m.t += m.step
+    }
+    m.t -= 1.0
+}
+
+@derive(Copy, Eq)
+enum TapState {
+    /// Silent until the reserve has built up.
+    Waiting
+    Playing
+    /// Fading out before skipping a backlog.
+    Skipping
+}
+
+/// The output side of one queue.
+pub struct MicTap {
+    queue: Queue
+    state: TapState = .Waiting
+    /// The last four samples taken from the queue, newest last.
+    h0: f32 = 0.0, h1: f32 = 0.0, h2: f32 = 0.0, h3: f32 = 0.0
+    /// How far playback is between `h1` and `h2`.
+    frac: f32 = 0.0
+    /// The reserve aimed for, and the one actually there (smoothed over about a second).
+    reserve: f32 = 720.0
+    level: f32 = 720.0
+    fade: f32 = 0.0
+    calm: u64 = 0
+    /// How many times the mic has run dry.
+    dropouts: u64 = 0
+}
+
+pub fn MicTap.new() -> MicTap { MicTap { queue: Queue.new() } }
+
+fn MicTap.forget(mut t: MicTap) {
+    t.h0 = 0.0
+    t.h1 = 0.0
+    t.h2 = 0.0
+    t.h3 = 0.0
+}
+
+/// Adds the next block of mic audio to `out` (interleaved stereo), scaled by `gain`.
+pub fn MicTap.read_into(mut t: MicTap, mut out: Vec<f32>, gain: f32) {
+    let frames = out.len() / 2
+    if frames == 0 { return }
+    let waiting = t.queue.len
+    if t.state == TapState.Waiting && waiting.to_f32() >= frames.to_f32() + t.reserve {
+        t.state = .Playing
+        // a microphone can hand over a pile of audio as it starts: only the newest is wanted
+        let keep = t.reserve.to_u64() + frames
+        if waiting > keep { t.queue.skip(waiting - keep) }
+        t.level = t.reserve
+        t.forget()
+        t.frac = 0.0
+    } else if t.state == TapState.Playing && waiting > frames + t.reserve.to_u64() + BACKLOG {
+        t.state = .Skipping
+    }
+    if t.state == TapState.Playing {
+        // follow the mic's clock: a little faster when audio piles up, slower when it runs low
+        t.level += (waiting.to_f32() - frames.to_f32() - t.level) * 0.02
+        t.calm += frames
+        if t.calm > CALM_FRAMES {
+            t.calm = 0
+            t.reserve = std.f32.max(t.reserve - RESERVE_STEP, RESERVE)
+        }
+    }
+    // 5 ms too much or too little in reserve bends the speed all the way
+    let speed = 1.0 + std.f32.clamp((t.level - t.reserve) * (MAX_BEND / 240.0), -MAX_BEND, MAX_BEND)
+    for i in 0..frames {
+        t.fade = if t.state == TapState.Playing { std.f32.min(t.fade + TAP_FADE, 1.0) } else { std.f32.max(t.fade - TAP_FADE, 0.0) }
+        if t.state == TapState.Skipping && t.fade <= 0.0 {
+            // the output stalled and a pile of old audio is waiting: jump to the newest
+            let keep = t.reserve.to_u64() + frames
+            if t.queue.len > keep { t.queue.skip(t.queue.len - keep) }
+            t.state = .Playing
+            t.level = t.reserve
+            t.forget()
+        }
+        if t.state == TapState.Playing {
+            t.frac += speed
+            while t.frac >= 1.0 && t.state == TapState.Playing {
+                if t.queue.pop() is .Some(x) {
+                    t.h0 = t.h1
+                    t.h1 = t.h2
+                    t.h2 = t.h3
+                    t.h3 = x
+                    t.frac -= 1.0
+                } else {
+                    // ran dry: fade out on what we have, and keep more in reserve from now on
+                    t.state = .Waiting
+                    t.dropouts += 1
+                    t.calm = 0
+                    t.reserve = std.f32.min(t.reserve + RESERVE_STEP, MAX_RESERVE)
+                    t.frac = 0.999
+                }
+            }
+        }
+        if t.fade > 0.0 {
+            let s = loudmouth.voice.hermite(t.h0, t.h1, t.h2, t.h3, std.f32.min(t.frac, 1.0)) * t.fade * gain
+            out[2 * i] += s
+            out[2 * i + 1] += s
+        }
+    }
+}

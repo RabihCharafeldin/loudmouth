@@ -1,0 +1,401 @@
+/// The window: the header, the audio setup, the volume cards and the board of pads.
+namespace loudmouth.ui
+
+const EDGE: f32 = 24.0
+
+/// Draws the whole window for this frame.
+pub fn draw(mut a: loudmouth.app.App, mut u: Ui) needs { loudmouth.win.Win } {
+    u.top = if a.dialog is .Nothing { (if a.popup is .Nothing { BASE } else { MENU }) } else { DIALOG }
+    if u.list.is_some() { u.top = LIST }
+    let w = u.w - 2.0 * EDGE
+    header(mut a, mut u)
+    let y: f32 = 76.0
+    let foot = footer_height(a, mut u, w)
+    let bottom = u.h - foot
+    if a.settings_open {
+        // everything scrolls together, so the setup never squeezes the board out
+        let view = box(EDGE - 4.0, y, w + 8.0, bottom - y)
+        let (at, old) = u.scroll_begin(id("page"), view)
+        let from = y - at
+        let top = from
+        top += settings(mut a, mut u, EDGE, top, w) + 14.0
+        top += volume_cards(mut a, mut u, EDGE, top, w) + 22.0
+        board_header(mut a, mut u, EDGE, top + 18.0, w)
+        top += 46.0
+        top += if a.voice_page { voice_page(mut a, mut u, EDGE, top, w) } else { board(mut a, mut u, EDGE, top, w) }
+        u.scroll_end(id("page"), view, top - from + 8.0, old)
+    } else {
+        y += volume_cards(mut a, mut u, EDGE, y, w) + 22.0
+        board_header(mut a, mut u, EDGE, y + 18.0, w)
+        y += 46.0
+        let who = if a.voice_page { id("voices") } else { id("board") }
+        let view = box(EDGE - 4.0, y - 2.0, w + 8.0, bottom - y + 2.0)
+        let (at, old) = u.scroll_begin(who, view)
+        let tall = if a.voice_page { voice_page(mut a, mut u, EDGE, y - at, w) } else { board(mut a, mut u, EDGE, y - at, w) }
+        u.scroll_end(who, view, tall + 10.0, old)
+    }
+    footer(a, mut u, w, foot)
+    popups(mut a, mut u)
+    dialogs(mut a, mut u)
+    if u.ctrl && u.take_key(70) && a.dialog is .Nothing {
+        a.voice_page = false
+        let s = a.search.clone()
+        u.focus(id("search"), s, true)
+    }
+}
+
+fn header(mut a: loudmouth.app.App, mut u: Ui) needs { loudmouth.win.Win } {
+    let cy: f32 = 40.0
+    u.logo(EDGE, 18.0, 44.0)
+    let _ = u.text(EDGE + 56.0, 30.0, TITLE, "Loudmouth", TEXT)
+    let _ = u.text(EDGE + 56.0, 52.0, SMALL, "your soundboard, straight through your mic", MUTED)
+    let x = u.w - EDGE
+    let (stop, x1) = u.pill_right(id("stop-all"), x, cy, I_STOP, "Stop all", PLAIN)
+    if stop { a.stop_all() }
+    let (gear, x2) = u.pill_right(id("gear"), x1 - 8.0, cy, I_GEAR_SIX, "", PLAIN)
+    u.hint(box(x2, cy - 18.0, 36.0, 36.0), "Audio setup")
+    // the state of things, with a dot that breathes while audio flows
+    let text = a.pill.clone()
+    let color = a.pill_color
+    let w = u.width(SMALL_BOLD, text) + 40.0
+    let b = box(x2 - 10.0 - w, cy - 15.0, w, 30.0)
+    let hit = u.hit(id("status"), b)
+    if hit.hovered { u.cursor = HAND }
+    u.canvas.bordered(b, 15.0, blend(BG, color, if hit.hovered { 0.16 } else { 0.10 }), blend(BG, color, 0.3), 1.0)
+    if a.live {
+        let pulse = 0.5 + 0.5 * std.f32.sin((u.now % 2417).to_f32() * 0.0026)
+        u.canvas.circle(b.x + 16.0, cy, 4.0 + 4.0 * pulse, color, 0.25 * (1.0 - pulse))
+    }
+    u.canvas.circle(b.x + 16.0, cy, 4.0, color, 1.0)
+    let _ = u.text(b.x + 28.0, cy, SMALL_BOLD, text, color)
+    if gear || hit.clicked {
+        a.settings_open = !a.settings_open
+        u.scroll_home(id("page"))
+    }
+    if a.cfg.voice.enabled {
+        let p = a.voices[a.preset()].clone()
+        let look = Look { fill: blend(BG, ACCENT, 0.35), hover: blend(BG, ACCENT, 0.5), ..PLAIN.small() }
+        let pw = u.pill_width(p.icon, p.name, look)
+        if b.x - 10.0 - pw > EDGE + 330.0 {
+            let (go, left) = u.pill_right(id("voice-on"), b.x - 10.0, cy, p.icon, p.name, look)
+            u.hint(box(left, cy - 15.0, pw, 30.0), "Voice changer is on")
+            if go { a.voice_page = true }
+        }
+    }
+}
+
+fn foot_text(a: loudmouth.app.App) -> (str, u32) { if a.toast is .Some(t) { (t.text.clone(), t.color) } else { (a.status.clone(), a.status_color) } }
+
+fn footer_height(a: loudmouth.app.App, mut u: Ui, w: f32) -> f32 needs { loudmouth.win.Win } {
+    let (text, _) = foot_text(a)
+    std.f32.max(u.para_height(w, SMALL, text), 16.0) + 24.0
+}
+
+fn footer(a: loudmouth.app.App, mut u: Ui, w: f32, h: f32) needs { loudmouth.win.Win } {
+    let (text, color) = foot_text(a)
+    let _ = u.para(EDGE, u.h - h + 9.0, w, SMALL, text, color)
+}
+
+// ------------------------------------------------------------------ audio setup
+
+const MANUAL_HELP: str = "Switched off: Loudmouth leaves Windows' settings alone. Pick “CABLE Output” as the microphone inside Discord or the game yourself (it only carries sound while Loudmouth is open). In Discord, set Noise Suppression to None."
+const CABLE_HELP: str = "VB-Cable is a free driver that adds a second, pretend microphone to Windows. Loudmouth talks into it, and your games and calls listen to it. Download it, unzip it, right-click VBCABLE_Setup_x64 and choose “Run as administrator”, then restart your PC."
+
+fn settings(mut a: loudmouth.app.App, mut u: Ui, x: f32, y: f32, w: f32) -> f32 needs { loudmouth.win.Win } {
+    // the panel is as tall as it was when last drawn, which is right from the second frame on
+    let tall = settings_height(a, mut u, w)
+    u.canvas.round(box(x, y, w, tall), 18.0, SURFACE, 1.0)
+    let l = x + 20.0
+    let r = x + w - 20.0
+    let at = y + 20.0
+    let _ = u.text(l, at + 15.0, H2, "Audio setup", TEXT)
+    let (again, _) = u.pill_right(id("refresh"), r, at + 15.0, I_ARROWS_CLOCKWISE, "Refresh devices", PLAIN.small())
+    if again { a.look_again = true }
+    at += 44.0
+    at += steps(mut a, mut u, l, at, w - 40.0) + 16.0
+
+    let icons: [str; 3] = [I_MICROPHONE, I_SPEAKER_HIGH, I_HEADPHONES]
+    let labels: [str; 3] = ["Your microphone", "Send to (virtual mic)", "You hear sounds on"]
+    for i in 0..3u64 {
+        let cy = at + 17.0
+        let _ = u.text(l, cy, ICON_SMALL, icons[i], MUTED)
+        let _ = u.text(l + 26.0, cy, BODY, labels[i], TEXT)
+        let names: Vec<str> = []
+        for d in (if i == 0 { a.mics } else { a.speakers }) { names.push(d.name.clone()) }
+        let now = if i == 0 { a.mic.clone() } else if i == 1 { a.out.clone() } else { a.mon.clone() }
+        let pick = u.combo(id(labels[i]), box(l + 190.0, at, w - 230.0, 34.0), if now.len() == 0 { "(none)" } else { now }, names)
+        if pick is .Some(k) {
+            if k < names.len() {
+                if i == 0 { a.mic = names[k].clone() } else if i == 1 { a.out = names[k].clone() } else { a.mon = names[k].clone() }
+                a.reopen = true
+            }
+        }
+        at += 42.0
+    }
+    at += 6.0
+    u.canvas.rect(box(l, at, w - 40.0, 1.0), BORDER)
+    at += 15.0
+    let cy = at + 15.0
+    let e = u.text(l, cy, BODY, "Stop-all hotkey", TEXT) + 14.0
+    let set = a.cfg.stop_hotkey
+    let shown = if set is .Some(k) { loudmouth.win.hotkey_text(k) } else { "none" }
+    e = u.chip(e, cy, shown, if set.is_some() { TEXT } else { DIM }, TILE, 10.0, 26.0) + 10.0
+    if u.pill(id("stop-change"), e, cy, "", "Change", PLAIN.small()) { a.capture(.StopAll, "to stop all sounds", false) }
+    e += u.pill_width("", "Change", PLAIN.small()) + 8.0
+    if set.is_some() && u.pill(id("stop-clear"), e, cy, I_X, "", PLAIN.small()) { a.assign(.StopAll, .None) }
+    if u.switch(id("autostart"), r, cy, a.autostart, ACCENT) {
+        let on = !a.autostart
+        if loudmouth.win.set_autostart(on) {
+            a.autostart = on
+            a.say(if on { "Loudmouth will start with Windows." } else { "Removed from Windows startup." }, GOOD, 4000)
+        } else { a.say("Couldn't change the startup setting.", BAD, 4000) }
+    }
+    let _ = u.text_right(r - 50.0, cy, BODY, "Start with Windows", TEXT)
+    tall
+}
+
+fn settings_height(a: loudmouth.app.App, mut u: Ui, w: f32) -> f32 needs { loudmouth.win.Win } { 20.0 + 44.0 + steps_height(a, mut u, w - 40.0) + 16.0 + 126.0 + 6.0 + 15.0 + 30.0 + 20.0 }
+
+struct SetupStep { done: bool, name: str, help: str, button: str }
+
+/// What has to be true before anyone else hears you.
+fn setup(a: loudmouth.app.App) -> [SetupStep; 3] {
+    let installed = false
+    for d in a.speakers { if loudmouth.audio.is_cable_input(d.name) { installed = true } }
+    let sending = installed && loudmouth.audio.is_cable_input(a.out) && a.out_open
+    let everywhere = a.mic_taken || loudmouth.app.lower(a.default_mic).contains("cable output")
+    let real = if a.cfg.real_mic_name.len() == 0 { "your normal microphone" } else { a.cfg.real_mic_name.clone() }
+    [
+        SetupStep { done: installed, name: "Install the virtual cable", help: CABLE_HELP, button: "Get VB-Cable" }
+        SetupStep {
+            done: sending, name: "Loudmouth sends your voice into it"
+            help: if installed { "Pick your real microphone, and the “VB-Audio Virtual Cable” device as “Send to”, below. Loudmouth usually does this for you." } else { "Nothing to do here: Loudmouth picks the cable by itself once it's installed." }
+            button: if installed { "Refresh devices" } else { "" }
+        }
+        SetupStep {
+            done: everywhere, name: "Loudmouth is your microphone while it's open"
+            help: if a.cfg.take_over_mic { "While Loudmouth is open, it is the microphone Windows gives to every app. When you close it, Windows goes back to $real. So leave Discord and your games on “Default” and people always hear you: through Loudmouth when it's open, normally when it isn't. In Discord, set Noise Suppression to None so your sounds aren't filtered out." } else { MANUAL_HELP }
+            button: if installed && !a.cfg.take_over_mic { "Open Windows microphones" } else { "" }
+        }
+    ]
+}
+
+fn steps_height(a: loudmouth.app.App, mut u: Ui, w: f32) -> f32 needs { loudmouth.win.Win } {
+    let all = setup(a)
+    let h: f32 = 12.0 + 18.0 + 12.0
+    let done = true
+    for i in 0..3u64 {
+        h += 10.0 + 18.0
+        if !all[i].done { done = false }
+        if !all[i].done || i == 2 { h += 3.0 + u.para_height(w - 56.0 - step_side(all[i], i, mut u), SMALL, all[i].help) }
+    }
+    if done { h } else { h + 26.0 }
+}
+
+/// How much room the button or switch beside a step takes.
+fn step_side(s: SetupStep, i: u64, mut u: Ui) -> f32 needs { loudmouth.win.Win } {
+    let side: f32 = 0.0
+    if s.button.len() > 0 && !s.done { side = u.pill_width(I_ARROW_SQUARE_OUT, s.button, PLAIN.small()) + 12.0 }
+    if i == 2 { side = std.f32.max(side, 120.0) }
+    side
+}
+
+fn steps(mut a: loudmouth.app.App, mut u: Ui, x: f32, y: f32, w: f32) -> f32 needs { loudmouth.win.Win } {
+    let all = setup(a)
+    let installed = all[0].done
+    let ready = all[0].done && all[1].done && all[2].done
+    let tall = steps_height(a, mut u, w)
+    u.canvas.round(box(x, y, w, tall), 12.0, blend(SURFACE, if ready { GOOD } else { ACCENT }, 0.08), 1.0)
+    let at = y + 12.0
+    let _ = u.text(x + 14.0, at + 9.0, BODY_BOLD, if ready { "All set: everything on this PC hears your Loudmouth voice." } else { "Getting heard: three steps, once" }, if ready { GOOD } else { TEXT })
+    at += 18.0
+    for i in 0..3u64 {
+        let s = all[i].clone()
+        at += 10.0
+        let _ = u.text(x + 14.0, at + 9.0, ICON_SMALL, if s.done { I_CHECK_CIRCLE } else { I_CIRCLE }, if s.done { GOOD } else { MUTED })
+        let _ = u.text(x + 40.0, at + 9.0, BODY_BOLD, "${i + 1}. ${s.name}", if s.done { MUTED } else { TEXT })
+        let side = step_side(s, i, mut u)
+        let r = x + w - 14.0
+        if i == 2 && installed {
+            if u.switch(id("take-over"), r, at + 11.0, a.cfg.take_over_mic, ACCENT) {
+                a.cfg.take_over_mic = !a.cfg.take_over_mic
+                a.save_soon()
+                if a.cfg.take_over_mic { a.reopen = true } else { a.give_back_mic = true }
+            }
+            let _ = u.text_right(r - 48.0, at + 11.0, SMALL, "Automatic", MUTED)
+            u.hint(box(r - 110.0, at, 110.0, 22.0), "Become the Windows default microphone while open, and give it back on closing")
+        }
+        if s.button.len() > 0 && !s.done {
+            let line = if i == 2 { at + 42.0 } else { at + 15.0 }
+            let (go, _) = u.pill_right(id(s.button), r, line, I_ARROW_SQUARE_OUT, s.button, PRIMARY.small())
+            if go { if i == 0 { loudmouth.win.open("https://vb-audio.com/Cable/") } else if i == 1 { a.look_again = true } else { loudmouth.win.open_microphones() } }
+        }
+        at += 18.0
+        if !s.done || i == 2 { at += 3.0 + u.para(x + 40.0, at + 3.0, w - 56.0 - side, SMALL, s.help, MUTED) }
+    }
+    if !ready { let _ = u.text(x + 14.0, at + 19.0, SMALL, "Did a step just now? Click “Refresh devices” above and the ticks update.", DIM) }
+    tall
+}
+
+// ------------------------------------------------------------------ volumes
+
+fn volume_cards(mut a: loudmouth.app.App, mut u: Ui, x: f32, y: f32, w: f32) -> f32 needs { loudmouth.win.Win } {
+    let cw = (w - 28.0) / 3.0
+    let h: f32 = 134.0
+    for i in 0..3u64 {
+        let l = x + i.to_f32() * (cw + 14.0)
+        u.canvas.round(box(l, y, cw, h), 18.0, CARD, 1.0)
+        let on = if i == 0 { a.cfg.mic_on } else if i == 2 { a.cfg.monitor_on } else { true }
+        let icon = if i == 0 { (if on { I_MICROPHONE } else { I_MICROPHONE_SLASH }) } else if i == 1 { I_SPEAKER_HIGH } else { I_HEADPHONES }
+        let value = if i == 0 { a.cfg.mic_volume } else if i == 1 { a.cfg.sfx_volume } else { a.cfg.mon_volume }
+        let muted = i == 0 && !on
+        let e = u.text(l + 18.0, y + 29.0, ICON, icon, if muted { BAD } else { ACCENT })
+        let _ = u.text(e + 10.0, y + 29.0, BODY_BOLD, ["Microphone", "Others hear", "You hear"][i], TEXT)
+        let _ = u.text_right(l + cw - 18.0, y + 29.0, BODY, if muted { "Muted" } else { "$value%" }, if muted { BAD } else { MUTED })
+        let now = u.slider(id(["mic-vol", "sfx-vol", "mon-vol"][i]), l + 8.0, y + 50.0, cw - 16.0, value, 0, 200, 100, 5, if on { ACCENT } else { DIM })
+        if now != value {
+            if i == 0 { a.cfg.mic_volume = now } else if i == 1 { a.cfg.sfx_volume = now } else { a.cfg.mon_volume = now }
+            a.save_soon()
+        }
+        let cy = y + 102.0
+        if i == 0 {
+            meter(mut u, l + 18.0, cy, std.f32.min(cw - 170.0, 150.0), a.meter)
+            if u.switch(id("mic-on"), l + cw - 18.0, cy, on, ACCENT) {
+                a.cfg.mic_on = !on
+                a.save_soon()
+            }
+            let _ = u.text_right(l + cw - 68.0, cy, SMALL, "Mic on", MUTED)
+        } else if i == 1 { u.text_cut(l + 18.0, cy, cw - 36.0, SMALL, "Sound volume in Discord, games & calls", DIM) } else {
+            u.text_cut(l + 18.0, cy, cw - 90.0, SMALL, "Sounds in your headset", DIM)
+            if u.switch(id("mon-on"), l + cw - 18.0, cy, on, ACCENT) {
+                a.cfg.monitor_on = !on
+                a.save_soon()
+            }
+        }
+    }
+    h
+}
+
+/// The mic level as a row of lit segments.
+fn meter(mut u: Ui, x: f32, cy: f32, w: f32, level: f32) {
+    let n: u64 = 20
+    let seg = (w - 2.0 * (n - 1).to_f32()) / n.to_f32()
+    let lit = std.f32.round(level * n.to_f32()).to_u64()
+    for i in 0..n {
+        let part = i.to_f32() / n.to_f32()
+        let c = if i >= lit { BORDER } else if part < 0.7 { GOOD } else if part < 0.9 { WARN } else { BAD }
+        u.canvas.round(box(x + i.to_f32() * (seg + 2.0), cy - 4.0, seg, 8.0), 2.0, c, 1.0)
+    }
+}
+
+// ------------------------------------------------------------------ the board
+
+fn board_header(mut a: loudmouth.app.App, mut u: Ui, x: f32, cy: f32, w: f32) needs { loudmouth.win.Win } {
+    let (sounds, e1) = u.tab(id("tab-sounds"), x, cy, "Sounds", "${a.names.len()}", !a.voice_page, false)
+    let (voices, e2) = u.tab(id("tab-voice"), e1 + 22.0, cy, "Voice changer", "", a.voice_page, a.cfg.voice.enabled)
+    if sounds { a.voice_page = false }
+    if voices { a.voice_page = true }
+    if a.voice_page {
+        voice_switch(mut a, mut u, x + w, cy)
+        return
+    }
+    let (add, x1) = u.pill_right(id("add"), x + w, cy, I_PLUS, "Add sounds", PRIMARY)
+    if add { a.pick = .Some(0) }
+    let (crop, x2) = u.pill_right(id("crop"), x1 - 8.0, cy, I_SCISSORS, "Crop a song", PLAIN)
+    if crop { a.pick = .Some(1) }
+    let (folder, x3) = u.pill_right(id("folder"), x2 - 8.0, cy, I_FOLDER_OPEN, "", PLAIN)
+    u.hint(box(x3, cy - 18.0, 36.0, 36.0), "Open the sounds folder")
+    if folder { loudmouth.win.open(a.sounds_dir()) }
+    let sw = std.f32.min(x3 - 8.0 - (e2 + 20.0), 226.0)
+    if sw > 110.0 {
+        let b = box(x3 - 8.0 - sw, cy - 18.0, sw, 36.0)
+        let typing = u.is_typing(id("search"))
+        u.canvas.bordered(b, 11.0, TILE, if typing { ACCENT } else { TILE }, 1.0)
+        let _ = u.text(b.x + 12.0, cy, ICON_SMALL, I_MAGNIFYING_GLASS, DIM)
+        if typing && u.take_key(27) {
+            a.search = ""
+            u.blur()
+        }
+        let _ = u.edit(id("search"), box(b.x + 34.0, b.y, sw - 44.0, 36.0), mut a.search, BODY, false, "Search sounds", TEXT)
+        if b.x - e2 > 200.0 { let _ = u.text(e2 + 22.0, cy, SMALL, "Right-click a pad for more", DIM) }
+    }
+}
+
+const PAD_H: f32 = 106.0
+const PAD_GAP: f32 = 14.0
+
+fn board(mut a: loudmouth.app.App, mut u: Ui, x: f32, y: f32, w: f32) -> f32 needs { loudmouth.win.Win } {
+    let filter = loudmouth.app.lower(a.search.trim())
+    let shown: Vec<str> = []
+    for n in a.names { if loudmouth.app.contains(loudmouth.app.lower(loudmouth.app.display_name(n)), filter) { shown.push(n.clone()) } }
+    let adding = filter.len() == 0
+    let total = shown.len() + (if adding { 1u64 } else { 0u64 })
+    if total == 0 {
+        u.text_mid(x + w * 0.5, y + 50.0, BODY, "No sounds match “${a.search.trim()}”", MUTED)
+        return 100.0
+    }
+    let cols = std.num.max(((w + PAD_GAP) / (180.0 + PAD_GAP)).to_u64(), 1)
+    let tw = (w - (cols - 1).to_f32() * PAD_GAP) / cols.to_f32()
+    for i in 0..total {
+        let b = box(x + (i % cols).to_f32() * (tw + PAD_GAP), y + (i / cols).to_f32() * (PAD_H + PAD_GAP), tw, PAD_H)
+        if !u.canvas.visible(b) { continue }
+        if i == shown.len() {
+            let hit = u.hit(id("add-pad"), b)
+            if hit.hovered { u.cursor = HAND }
+            u.canvas.bordered(b, 16.0, if hit.hovered { blend(BG, ACCENT, 0.06) } else { BG }, if hit.hovered { ACCENT } else { BORDER }, 2.0)
+            let fg = if hit.hovered { TEXT } else { MUTED }
+            u.text_mid(b.cx(), b.cy() - 18.0, ICON_BIG, I_PLUS, fg)
+            u.text_mid(b.cx(), b.cy() + 17.0, BODY_BOLD, "Add sounds", fg)
+            u.text_mid(b.cx(), b.cy() + 35.0, SMALL, "or drop audio files here", DIM)
+            if hit.clicked { a.pick = .Some(0) }
+            continue
+        }
+        pad(mut a, mut u, shown[i], b)
+    }
+    ((total + cols - 1) / cols).to_f32() * (PAD_H + PAD_GAP) - PAD_GAP
+}
+
+fn pad(mut a: loudmouth.app.App, mut u: Ui, name: str, b: Box) needs { loudmouth.win.Win } {
+    let hit = u.hit(id(name), b)
+    if hit.hovered { u.cursor = HAND }
+    if hit.clicked { a.play(name) }
+    if hit.right { a.popup = .Pad { name: name.clone(), x: u.mx, y: u.my } }
+    let volume = a.volume_of(name)
+    if hit.hovered && u.ctrl && u.wheel != 0.0 {
+        volume = std.num.clamp(volume + (if u.wheel > 0.0 { 10 } else { -10 }), 0, 200)
+        u.wheel = 0.0
+        a.set_volume(name, volume)
+        a.say("${loudmouth.app.display_name(name)}: volume $volume%", TEXT, 1500)
+    }
+    let color = TILE_COLORS[loudmouth.app.tile_color_index(name)]
+    let bad = if a.sound(name) is .Some(i) { a.sounds[i].problem.clone() } else { "" }
+    let part = a.progress(name)
+    let fill = TILE
+    let line = TILE
+    if a.flashing(name) {
+        fill = blend(TILE, color, 0.34)
+        line = blend(color, WHITE, 0.35)
+        u.lively = true
+    } else if part.is_some() {
+        fill = blend(TILE, color, 0.13)
+        line = color
+    } else if hit.hovered {
+        fill = TILE_HOVER
+        line = TILE_HOVER
+    }
+    u.canvas.bordered(b, 16.0, fill, line, 2.0)
+    u.canvas.round(box(b.x + 16.0, b.y + 17.0, 4.0, 20.0), 2.0, if bad.len() > 0 { DIM } else { color }, 1.0)
+    u.text_two(b.x + 30.0, b.y + 13.0, b.w - 46.0, TILE_FONT, loudmouth.app.display_name(name), if bad.len() > 0 { MUTED } else { TEXT })
+    let cy = b.bottom() - 22.0
+    let vw = u.width(SMALL, "$volume%")
+    let _ = u.text_right(b.right() - 16.0, cy, SMALL, "$volume%", if volume == 100 { DIM } else { TEXT })
+    if bad.len() > 0 {
+        let e = u.text(b.x + 16.0, cy, ICON_SMALL, I_WARNING, WARN)
+        u.text_cut(e + 6.0, cy, b.w - 60.0 - vw, SMALL, "can't read this file", WARN)
+        u.hint(b, bad)
+    } else {
+        let hk: Option<loudmouth.app.Hotkey> = if a.cfg.sound(name) is .Some(i) { a.cfg.sounds[i].hotkey } else { .None }
+        if hk is .Some(k) { let _ = u.chip(b.x + 16.0, cy, loudmouth.win.hotkey_text(k), blend(color, TEXT, 0.55), BG, 9.0, 21.0) } else { let _ = u.text(b.x + 16.0, cy, SMALL, "no hotkey", DIM) }
+    }
+    if part is .Some(f) { u.canvas.round(box(b.x + 16.0, b.bottom() - 8.0, (b.w - 32.0) * f, 3.0), 1.5, color, 1.0) }
+}

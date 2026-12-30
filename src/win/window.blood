@@ -1,0 +1,242 @@
+/// The thread that owns Loudmouth's windows and hotkeys. It does as little as possible: it passes
+/// what happens on to the app's own thread, so dragging the window or picking files never holds
+/// up a hotkey.
+namespace loudmouth.win
+
+/// Messages the app's thread gets, on top of the window messages (which arrive as `FORWARD + n`).
+pub const FORWARD: u32 = 0x8000
+/// The two windows exist: main in `wparam`, the in-game card in `lparam`.
+pub const GOT_WINDOWS: u32 = 0x83F0
+/// Another program already uses hotkey number `wparam`.
+pub const HOTKEY_TAKEN: u32 = 0x83F1
+/// The file dialog closed; `wparam` is a block of memory with the picked files, or 0.
+pub const FILES_PICKED: u32 = 0x83F2
+/// Background work or the audio thread has something to say.
+pub const NEWS: u32 = 0x83F3
+
+/// Messages the app sends to the window.
+pub const DO_CURSOR: u32 = 0x8401
+pub const DO_HOTKEY: u32 = 0x8403
+pub const DO_CLEAR_HOTKEYS: u32 = 0x8404
+pub const DO_PICK_FILES: u32 = 0x8405
+pub const DO_CLOSE: u32 = 0x8406
+
+// what the window remembers for its procedure, in its extra bytes
+const SLOT_THREAD: i32 = 0
+const SLOT_CURSOR: i32 = 8
+const SLOT_MIN: i32 = 16
+const SLOT_ENDED: i32 = 24
+
+@c_fn("lm_wndproc")
+pub fn wndproc(h: u64, msg: u32, w: u64, l: i64) -> i64 {
+    provide { Win } { handle(h, msg, w, l) }
+}
+
+fn handle(h: u64, msg: u32, w: u64, l: i64) -> i64 needs { Win } {
+    let tid = if msg == 0x81 { 0 } else { Win.get_long(h, SLOT_THREAD).to_u32() }
+    if tid == 0 { return Win.def_proc(h, msg, w, l) }
+    let tell = false
+    match msg {
+        // paint: the app draws; Windows only needs to hear that it's been dealt with
+        0x0F => {
+            let p = PaintStruct {}
+            let _ = Win.begin_paint(h, mut p)
+            let _ = Win.end_paint(h, p)
+            let _ = Win.post_thread(tid, FORWARD + msg, 0, 0)
+            return 0
+        }
+        0x14 => return 1
+        0x10 => {
+            let _ = Win.post_thread(tid, FORWARD + msg, 0, 0)
+            return 0
+        }
+        // Windows is shutting down: wait a moment while the app puts the microphone back
+        0x16 => {
+            if w != 0 {
+                let _ = Win.post_thread(tid, FORWARD + msg, 0, 0)
+                for _ in 0..60u64 {
+                    if Win.get_long(h, SLOT_ENDED) != 0 { break }
+                    Win.sleep(50)
+                }
+            }
+            return 0
+        }
+        0x02 => {
+            Win.quit(0)
+            return 0
+        }
+        // the smallest size
+        0x24 => {
+            let min = Win.get_long(h, SLOT_MIN)
+            if min != 0 { let _ = Win.poke32s(l.to_u64() + 24, [(min & 0xFFFF).to_i32(), ((min >> 16) & 0xFFFF).to_i32()], 8) }
+            return 0
+        }
+        0x20 => {
+            if (l & 0xFFFF) == 1 {
+                let _ = Win.set_cursor(Win.get_long(h, SLOT_CURSOR).to_u64())
+                return 1
+            }
+        }
+        // moved to a screen with a different scale
+        0x2E0 => {
+            let r: Vec<u32> = [0, 0, 0, 0]
+            let _ = Win.peek32s(mut r, l.to_u64(), 16)
+            let _ = Win.set_pos(h, 0, r[0].to_i32(), r[1].to_i32(), r[2].to_i32() - r[0].to_i32(), r[3].to_i32() - r[1].to_i32(), 0x14)
+            let _ = Win.post_thread(tid, FORWARD + msg, w, 0)
+            return 0
+        }
+        0x200 => {
+            let t = TrackMouse { hwnd: h }
+            let _ = Win.track_mouse(mut t)
+            tell = true
+        }
+        0x201 | 0x203 => {
+            let _ = Win.capture(h)
+            tell = true
+        }
+        0x202 => {
+            let _ = Win.release_capture()
+            tell = true
+        }
+        // files dropped on the window
+        0x233 => {
+            let _ = Win.post_thread(tid, FORWARD + msg, w, 0)
+            return 0
+        }
+        0x312 => {
+            let _ = Win.post_thread(tid, FORWARD + msg, w, 0)
+            return 0
+        }
+        0x204 | 0x205 | 0x20A | 0x2A3 | 0x100 | 0x102 | 0x05 | 0x07 | 0x08 => tell = true
+        DO_CURSOR => {
+            if Win.get_long(h, SLOT_CURSOR) != w.to_i64() {
+                let _ = Win.set_long(h, SLOT_CURSOR, w.to_i64())
+                if l != 0 { let _ = Win.set_cursor(w) }
+            }
+            return 0
+        }
+        DO_HOTKEY => {
+            // 0x4000: holding the key down doesn't repeat it
+            if Win.hotkey_on(h, w.to_i32(), (l & 0xFFFF).to_u32() | 0x4000, (l >> 16).to_u32()) == 0 { let _ = Win.post_thread(tid, HOTKEY_TAKEN, w, 0) }
+            return 0
+        }
+        DO_CLEAR_HOTKEYS => {
+            for id in 1..=w { let _ = Win.hotkey_off(h, id.to_i32()) }
+            return 0
+        }
+        DO_PICK_FILES => {
+            pick_files(h, tid, w)
+            return 0
+        }
+        DO_CLOSE => {
+            let _ = Win.destroy(h)
+            return 0
+        }
+        _ => {}
+    }
+    if tell { let _ = Win.post_thread(tid, FORWARD + msg, w, l) }
+    Win.def_proc(h, msg, w, l)
+}
+
+/// Asks for audio files with the normal Windows dialog. The answer is a list of names, each
+/// ending in a zero: the folder first when there are several.
+fn pick_files(h: u64, tid: u32, kind: u64) needs { Win } {
+    let exts: str = ""
+    for e in loudmouth.codec.AUDIO_EXTS {
+        if exts.len() > 0 { exts.push(";") }
+        exts.push("*.$e")
+    }
+    let filter: Vec<u16> = []
+    for part in ["Audio files", exts, "All files", "*.*"] { for c in wide(part) { filter.push(c) } }
+    filter.push(0)
+    let title = wide(if kind == 0 { "Add sounds" } else { "Pick a song to crop" })
+    let block = Win.global_alloc(0x40, 131072)
+    let o = OpenFileName {
+        owner: h, filter: Win.addr16(filter, 0, 0), file: block, max_file: 65000, title: Win.addr16(title, 0, 0)
+        flags: 0x80000 | 0x200 | 0x1000 | 0x800 | 0x8 | 0x4
+    }
+    let ok = Win.open_dialog(mut o) != 0
+    keep(filter)
+    keep(title)
+    if !ok {
+        let _ = Win.global_free(block)
+        block = 0
+    }
+    let _ = Win.post_thread(tid, FILES_PICKED, block, kind.to_i64())
+}
+
+/// How the main window opens.
+@derive(Copy)
+pub struct Opening { x: i32, y: i32, w: i32, h: i32, min_w: i32, min_h: i32, minimized: bool }
+
+/// Makes both windows and runs their messages until the main one is closed.
+pub fn window_thread(tid: u32, open: Opening) needs { Win } {
+    let _ = Win.com_init(0, 2 | 4)
+    let inst = Win.module(0)
+    let class = wide("LoudmouthWindow")
+    let card_class = wide("LoudmouthOverlay")
+    let title = wide("Loudmouth")
+    let proc = Win.wndproc_ptr().raw()
+    let arrow = Win.cursor(0, 32512)
+    let big = Win.icon(inst, 1, 1, 0, 0, 0x40)
+    let small = Win.icon(inst, 1, 1, 16, 16, 0)
+    let _ = Win.register_class(WndClass { style: 0, proc, wnd_extra: 32, instance: inst, icon: big, cursor: 0, class_name: Win.addr16(class, 0, 0), icon_small: small })
+    let _ = Win.register_class(WndClass { proc, wnd_extra: 32, instance: inst, cursor: arrow, class_name: Win.addr16(card_class, 0, 0) })
+    keep(class)
+    keep(card_class)
+    let h = Win.create_window(0, class, title, 0x00CF0000, open.x, open.y, open.w, open.h, 0, 0, inst, 0)
+    // on top of everything, see-through, and never takes a click or the keyboard
+    let card = Win.create_window(0x0800_00A8 | 0x0008_0000, card_class, card_class, 0x8000_0000, 0, 0, 1, 1, 0, 0, inst, 0)
+    let _ = Win.set_long(h, SLOT_CURSOR, arrow.to_i64())
+    let _ = Win.set_long(h, SLOT_MIN, open.min_w.to_i64() | (open.min_h.to_i64() << 16))
+    let dark: Vec<u32> = [1]
+    let _ = Win.title_color(h, 20, dark, 4)
+    let back: Vec<u32> = [0x00140F0D]
+    let _ = Win.title_color(h, 35, back, 4)
+    Win.accept_drops(h, 1)
+    let _ = Win.set_long(h, SLOT_THREAD, tid.to_i64())
+    let _ = Win.post_thread(tid, GOT_WINDOWS, h, card.to_i64())
+    if h != 0 {
+        let _ = Win.show(h, if open.minimized { 7 } else { 5 })
+        let m = Msg {}
+        while Win.get_message(mut m, 0, 0, 0) > 0 {
+            let _ = Win.translate(m)
+            let _ = Win.dispatch(m)
+        }
+    }
+    Win.com_done()
+}
+
+/// Tells the window procedure that the app has finished with a Windows shutdown.
+pub fn shutdown_done(h: u64) needs { Win } { let _ = Win.set_long(h, SLOT_ENDED, 1) }
+
+/// The files in the block of memory a file dialog left, and frees it.
+pub fn picked_files(block: u64) -> Vec<str> needs { Win } {
+    let out: Vec<str> = []
+    if block == 0 { return out }
+    let parts: Vec<str> = []
+    let at = block
+    loop {
+        let s = text_at(at)
+        if s.len() == 0 { break }
+        at += (Win.wide_len(at).to_u64() + 1) * 2
+        parts.push(s)
+    }
+    let _ = Win.global_free(block)
+    if parts.len() == 1 { return parts }
+    for i in 1..parts.len() { out.push("${parts[0]}\\${parts[i]}") }
+    out
+}
+
+/// The files of a drop, and lets go of it.
+pub fn dropped_files(drop: u64) -> Vec<str> needs { Win } {
+    let out: Vec<str> = []
+    let buf: Vec<u16> = Vec.filled(4096, 0)
+    let n = Win.dropped(drop, 0xFFFF_FFFF, mut buf, 0)
+    for i in 0..n {
+        let _ = Win.dropped(drop, i, mut buf, 4096)
+        out.push(narrow(buf))
+    }
+    Win.drop_done(drop)
+    out
+}

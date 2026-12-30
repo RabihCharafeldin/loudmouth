@@ -1,0 +1,125 @@
+/// Windows' microphones and speakers: which there are, which is the default, and changing it.
+namespace loudmouth.audio
+
+const CLSID_DEVICES: [u32; 4] = [0xBCDE0395, 0x467CE52F, 0x57C43D8E, 0x2E699192]
+const IID_DEVICES: [u32; 4] = [0xA95664D2, 0x4F359614, 0x8DDE46A7, 0xE61736B6]
+/// The Sound control panel's own way of changing the default device; every audio switcher uses it.
+const CLSID_POLICY: [u32; 4] = [0x870AF99C, 0x4F9E171D, 0x3DE60DAF, 0xC92B0CF4]
+const IID_POLICY: [u32; 4] = [0xF8679F50, 0x41CF850A, 0x0F43729C, 0xC8900229]
+const KEY_NAME: [u32; 5] = [0xA45C254E, 0x4EFDDF1C, 0xD1672080, 0xE050A846, 14]
+
+/// An audio device: Windows' own id for it, which stays the same across restarts, and the name
+/// shown in the Sound settings.
+@derive(Eq)
+pub struct Device { id: str, name: str }
+
+/// Is this recording device the virtual cable's listening end?
+pub fn is_cable_output(name: str) -> bool {
+    let n = loudmouth.app.lower(name)
+    n.contains("cable output") || (n.contains("vb-audio virtual cable") && !n.contains("16 ch"))
+}
+
+/// Is this playback device the cable's end that Loudmouth talks into? It's usually called "CABLE
+/// Input (VB-Audio Virtual Cable)", but newer drivers show up as "Speakers (VB-Audio Virtual
+/// Cable)".
+pub fn is_cable_input(name: str) -> bool {
+    let n = loudmouth.app.lower(name)
+    n.contains("cable input") || (n.contains("vb-audio virtual cable") && !n.contains("16 ch"))
+}
+
+/// The object that knows every device; release it afterwards. 0 when Windows has no audio.
+pub fn device_list() -> u64 needs { loudmouth.win.Win } {
+    let all: u64 = 0
+    if loudmouth.win.Win.com_create(CLSID_DEVICES, 0, 23, IID_DEVICES, mut all) < 0 { return 0 }
+    all
+}
+
+fn describe(device: u64) -> Device needs { loudmouth.win.Win, loudmouth.win.Com, std.Unsafe } {
+    let id: u64 = 0
+    let _ = loudmouth.win.Com.out0(loudmouth.win.method(device, 5), device, mut id)
+    let d = Device { id: loudmouth.win.take_text(id), name: "" }
+    let store: u64 = 0
+    if loudmouth.win.Com.out1(loudmouth.win.method(device, 4), device, 0, mut store) >= 0 && store != 0 {
+        let value: Vec<u64> = [0, 0, 0]
+        if loudmouth.win.Com.get_property(loudmouth.win.method(store, 5), store, KEY_NAME, mut value) >= 0 && (value[0] & 0xFFFF) == 31 { d.name = loudmouth.win.take_text(value[1]) }
+        loudmouth.win.release(store)
+    }
+    d
+}
+
+/// The working microphones (or speakers).
+pub fn devices(microphones: bool) -> Vec<Device> needs { loudmouth.win.Win, loudmouth.win.Com, std.Unsafe } {
+    let out: Vec<Device> = []
+    let all = device_list()
+    if all == 0 { return out }
+    let list: u64 = 0
+    if loudmouth.win.Com.out2(loudmouth.win.method(all, 3), all, if microphones { 1 } else { 0 }, 1, mut list) >= 0 && list != 0 {
+        let n: u32 = 0
+        let _ = loudmouth.win.Com.out32(loudmouth.win.method(list, 3), list, mut n)
+        for i in 0..n {
+            let d: u64 = 0
+            if loudmouth.win.Com.out1(loudmouth.win.method(list, 4), list, i.to_u64(), mut d) >= 0 && d != 0 {
+                out.push(describe(d))
+                loudmouth.win.release(d)
+            }
+        }
+        loudmouth.win.release(list)
+    }
+    loudmouth.win.release(all)
+    out
+}
+
+/// The default microphone (or speakers), for everything or for calls. Empty when there is none.
+pub fn default_device(microphones: bool, calls: bool) -> Device needs { loudmouth.win.Win, loudmouth.win.Com, std.Unsafe } {
+    let found = Device { id: "", name: "" }
+    let all = device_list()
+    if all == 0 { return found }
+    let d: u64 = 0
+    if loudmouth.win.Com.out2(loudmouth.win.method(all, 4), all, if microphones { 1 } else { 0 }, if calls { 2 } else { 0 }, mut d) >= 0 && d != 0 {
+        found = describe(d)
+        loudmouth.win.release(d)
+    }
+    loudmouth.win.release(all)
+    found
+}
+
+/// Makes a device the default for everything, or for calls.
+pub fn set_default_device(id: str, calls: bool) -> bool needs { loudmouth.win.Win, loudmouth.win.Com, std.Unsafe } {
+    if id.len() == 0 { return false }
+    let policy: u64 = 0
+    if loudmouth.win.Win.com_create(CLSID_POLICY, 0, 23, IID_POLICY, mut policy) < 0 || policy == 0 { return false }
+    let set = loudmouth.win.method(policy, 13)
+    let name = loudmouth.win.wide(id)
+    let ok = true
+    if calls { ok = loudmouth.win.Com.text2(set, policy, name, 2) >= 0 } else {
+        ok = loudmouth.win.Com.text2(set, policy, name, 0) >= 0
+        ok = loudmouth.win.Com.text2(set, policy, name, 1) >= 0 && ok
+    }
+    loudmouth.win.release(policy)
+    ok
+}
+
+/// What to do so Loudmouth is the default microphone.
+pub struct TakeOver {
+    /// The cable's listening end.
+    cable: Device
+    /// The microphone to give the default back to; `None` keeps what was remembered before.
+    remember: Option<Device>
+    /// The cable isn't the default yet.
+    switch: bool
+}
+
+/// Works that out from the microphones there are, the current default, and the microphone
+/// Loudmouth itself listens to.
+pub fn plan_take_over(mics: [Device], now: Device, own: str) -> Option<TakeOver> {
+    for m in mics {
+        if !is_cable_output(m.name) { continue }
+        // the usual case: your real microphone is the default, so that's the one to go back to
+        if now.id.len() > 0 && now.id != m.id { return .Some(TakeOver { cable: m.clone(), remember: .Some(now.clone()), switch: true }) }
+        // the cable already is (its installer does that): go back to the one Loudmouth listens to
+        let back: Option<Device> = .None
+        if now.id.len() > 0 { for x in mics { if x.name == own && x.id != m.id { back = .Some(x.clone()) } } }
+        return .Some(TakeOver { cable: m.clone(), remember: back, switch: now.id.len() == 0 })
+    }
+    .None
+}

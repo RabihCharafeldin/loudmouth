@@ -1,0 +1,66 @@
+namespace loudmouth.codec
+
+test "the fast transform matches the slow one" {
+    let m: u64 = 64
+    let x: Vec<f32> = []
+    for i in 0..m { x.push(std.f32.sin(i.to_f32() * 1.7) + 0.3) }
+    let out: Vec<f32> = Vec.filled(2 * m, 0.0)
+    let t = Imdct.new(m)
+    t.run(x, mut out)
+    for i in 0..(2 * m) {
+        let sum: f64 = 0.0
+        for k in 0..m { sum += x[k].to_f64() * std.f64.cos(3.141592653589793 / m.to_f64() * (i.to_f64() + 0.5 + m.to_f64() * 0.5) * (k.to_f64() + 0.5)) }
+        assert std.f64.abs(sum - out[i].to_f64()) < 0.001
+    }
+}
+
+fn tone(frames: u64, hz: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..frames {
+        let s = 0.4 * std.f32.sin(6.2831855 * std.f32.fract(hz * i.to_f32() / 48000.0))
+        out.push(s)
+        out.push(-s)
+    }
+    out
+}
+
+test "saved clips read back the same" {
+    let clip = tone(9000, 330.0)
+    for flac_file in [false, true] {
+        let bytes = if flac_file { write_flac(clip)? } else { write_wav(clip) }
+        assert std.f64.abs((seconds_of(bytes) ?? 0.0) - 0.1875) < 0.0001
+        let back = decode_file(bytes)?
+        assert back.len() == clip.len()
+        for i in 0..clip.len() { assert std.f32.abs(back[i] - clip[i]) < 0.0002 }
+    }
+}
+
+test "resampling keeps the length, the pitch and the level" {
+    let slow = Pcm { data: tone(22050, 480.0), rate: 22050 }
+    let out = resample(slow)
+    assert out.len() == 96000
+    let crossings: u64 = 0
+    let top: f32 = 0.0
+    for i in 1000..47000u64 {
+        if out[2 * i] <= 0.0 && out[2 * i + 2] > 0.0 { crossings += 1 }
+        top = std.f32.max(top, std.f32.abs(out[2 * i]))
+    }
+    // 480 Hz drawn at 48 kHz and played at 22.05 kHz is 220.5 Hz
+    assert crossings >= 210 && crossings <= 213
+    assert std.f32.abs(top - 0.4) < 0.01
+}
+
+test "nonsense isn't audio, and doesn't crash" {
+    let junk: Vec<u8> = []
+    let seed: u32 = 7
+    for _ in 0..5000u64 {
+        seed = seed.wrapping_mul(1103515245).wrapping_add(12345)
+        junk.push((seed >> 16).to_u8())
+    }
+    for head in [[0x52u8, 0x49, 0x46, 0x46], [0x4F, 0x67, 0x67, 0x53], [0x66, 0x4C, 0x61, 0x43], [0x46, 0x4F, 0x52, 0x4D], [0xFF, 0xFB, 0x90, 0x00], [0x49, 0x44, 0x33, 0x04]] {
+        for i in 0..4u64 { junk[i] = head[i] }
+        let _ = seconds_of(junk)
+        let read = try { decode_file(junk)?.len() } catch { Bad { .. } => 0 }
+        assert read < 10_000_000
+    }
+}

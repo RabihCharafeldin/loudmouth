@@ -1,0 +1,280 @@
+/// More building blocks: the talk detector, the vocoder, the stutter, the wah and the crackle.
+namespace loudmouth.voice
+
+const FAR: u64 = 1_000_000_000_000
+const LOUDEST: f32 = 1000000.0
+
+/// Tells speech from room noise. It learns how loud the room is, so a quiet microphone is treated
+/// the same as a loud one and soft word endings aren't mistaken for silence.
+pub struct Detector {
+    level: Envelope
+    /// The room's own noise level: the quietest the mic has been in the last few seconds.
+    floor: f32 = 0.0012
+    /// The quietest level in each of the last four stretches, and in the one under way.
+    lows: [f32; 4] = [1000000.0, 1000000.0, 1000000.0, 1000000.0]
+    low: f32 = 1000000.0
+    count: u64 = 0
+    stretch: u64
+    /// Samples still to skip at the start, while the level meter settles.
+    settling: u64
+    /// Samples left of the first listen, when the room is learned quickly.
+    learning: u64
+    rise: f32
+    /// Sound above the room noise right now (with a short hold, for the noise gate).
+    open: bool = false
+    /// Someone is speaking; short gaps between words still count.
+    talking: bool = false
+    /// Samples since the level was last above the threshold.
+    quiet_for: u64 = 1_000_000_000_000
+    hold: u64
+    sr: f32
+}
+
+pub fn Detector.new(sr: f32) -> Detector {
+    Detector {
+        level: Envelope.new(sr, 1.0, 120.0)
+        stretch: (0.75 * sr).to_u64(), settling: (0.05 * sr).to_u64(), learning: (0.6 * sr).to_u64()
+        rise: octaves(1.0 / (2.0 * sr)) // at most doubles in two seconds
+        hold: (0.18 * sr).to_u64(), sr
+    }
+}
+
+/// Listens to one sample and answers how loud the voice is. `open` and `talking` follow.
+pub fn Detector.process(mut d: Detector, x: f32) -> f32 {
+    let level = d.level.process(x)
+    // Speech always dips between words and syllables; steady room noise doesn't. So the
+    // quietest moment of the last three seconds is the room.
+    if d.settling > 0 { d.settling -= 1 } else {
+        d.low = std.f32.min(d.low, level)
+        d.count += 1
+        if d.count >= d.stretch {
+            d.lows = [d.lows[1], d.lows[2], d.lows[3], d.low]
+            d.low = LOUDEST
+            d.count = 0
+        }
+        let lowest = std.f32.min(d.low, std.f32.min(std.f32.min(d.lows[0], d.lows[1]), std.f32.min(d.lows[2], d.lows[3])))
+        if lowest < LOUDEST {
+            lowest = std.f32.clamp(lowest, 0.00005, 0.012)
+            if d.learning > 0 { d.learning -= 1 }
+            if lowest < d.floor || d.learning > 0 {
+                d.floor += (lowest - d.floor) * 0.001
+            } else {
+                // a room only gets noisier slowly; a long loud sentence mustn't count as noise
+                d.floor = std.f32.min(d.floor * d.rise, lowest)
+            }
+        }
+    }
+    // speech has to stand clear of the room noise; the limits keep it sane in a silent or noisy
+    // room (the floor is the room at its quietest, so the room itself reaches about twice that)
+    let threshold = std.f32.clamp(d.floor * 5.0, 0.0016, 0.03)
+    if level > threshold {
+        d.quiet_for = 0
+        d.open = true
+    } else {
+        if d.quiet_for < FAR { d.quiet_for += 1 }
+        if level < 0.6 * threshold && d.quiet_for > d.hold { d.open = false }
+    }
+    d.talking = d.quiet_for < (0.3 * d.sr).to_u64()
+    level
+}
+
+pub fn Detector.clear(mut d: Detector) {
+    d.level.level = 0.0
+    d.lows = [LOUDEST, LOUDEST, LOUDEST, LOUDEST]
+    d.low = LOUDEST
+    d.count = 0
+    d.settling = (0.05 * d.sr).to_u64()
+    d.open = false
+    d.quiet_for = FAR
+}
+
+const BANDS: u64 = 16
+
+/// How many notes each vocoder chord has, and the notes it adds above its root, in semitones:
+/// one note, power chord, major, minor, octaves (organ-like), diminished (evil).
+const CHORD_NOTES: [u64; 6] = [1, 2, 3, 3, 3, 3]
+const CHORDS: [f32; 18] = [
+    0.0, 0.0, 0.0,
+    0.0, 7.0, 0.0,
+    0.0, 4.0, 7.0,
+    0.0, 3.0, 7.0,
+    0.0, 12.0, 19.0,
+    0.0, 3.0, 6.0,
+]
+
+@derive(Copy)
+struct Band { listen: Biquad, sing: Biquad, level: f32 = 0.0, breath: f32 = 0.0 }
+
+/// The classic "singing robot": your mouth shapes a synthesiser chord. The voice is split into
+/// bands, the loudness of each band is measured, and the same bands of a buzzing chord are turned
+/// up and down to match. The words stay; the sound is all synth.
+pub struct Vocoder {
+    bands: Vec<Band>
+    phases: [f32; 8] = [0.0, 0.31, 0.62, 0.17, 0.48, 0.79, 0.05, 0.93]
+    noise: Noise
+    attack: f32
+    release: f32
+}
+
+pub fn Vocoder.new(sr: f32) -> Vocoder {
+    let bands: Vec<Band> = []
+    for k in 0..BANDS {
+        let hz = 140.0 * octaves(5.684498 * k.to_f32() / 15.0) // 140 Hz .. 7200 Hz
+        let filter = Biquad.bandpass(sr, hz, 5.0)
+        // the high bands carry "s" and "t", so their carrier is part hiss
+        bands.push(Band { listen: filter, sing: filter, breath: std.f32.clamp((hz - 2500.0) / 4000.0, 0.0, 1.0) })
+    }
+    Vocoder { bands, noise: Noise.new(0x7ea_cafe), attack: 1.0 - fade_coef(4.0, sr), release: 1.0 - fade_coef(30.0, sr) }
+}
+
+/// `root` is the lowest note in Hz and `chord` picks the notes above it (see `CHORDS`).
+pub fn Vocoder.process(mut v: Vocoder, x: f32, root: f32, chord: u64, sr: f32) -> f32 {
+    // the carrier: two slightly detuned sawtooth waves per note
+    let which = std.num.min(chord, 5)
+    let notes = CHORD_NOTES[which]
+    let buzz: f32 = 0.0
+    for i in 0..notes {
+        let hz = root * semitone_ratio(CHORDS[which * 3 + i])
+        let a = std.f32.fract(v.phases[2 * i] + hz * 0.997 / sr)
+        let b = std.f32.fract(v.phases[2 * i + 1] + hz * 1.003 / sr)
+        v.phases[2 * i] = a
+        v.phases[2 * i + 1] = b
+        buzz += 2.0 * (a + b) - 2.0
+    }
+    buzz /= std.f32.sqrt(2.0 * notes.to_f32())
+    let hiss = v.noise.sample()
+    let out: f32 = 0.0
+    let attack = v.attack
+    let release = v.release
+    for b in mut v.bands {
+        let heard = std.f32.abs(b.listen.process(x))
+        b.level += (heard - b.level) * (if heard > b.level { attack } else { release })
+        let carrier = buzz * (1.0 - 0.7 * b.breath) + hiss * b.breath * 1.5
+        out += b.sing.process(carrier) * b.level
+    }
+    out * 5.0
+}
+
+pub fn Vocoder.clear(mut v: Vocoder) {
+    for b in mut v.bands {
+        b.listen.clear()
+        b.sing.clear()
+        b.level = 0.0
+    }
+}
+
+/// 3 ms fades at the joins.
+const SEAM: u64 = 144
+
+/// The "my connection is lagging" sound: every so often the last syllable gets stuck and repeats
+/// a few times before the voice carries on.
+pub struct Stutter {
+    line: DelayLine
+    len: u64 = 1
+    /// Samples of repeating still to play, and how far into them we are.
+    left: u64 = 0
+    pos: u64 = 0
+    /// Fades the live voice back in after a repeat.
+    back: u64 = 144
+    /// Seconds of talking until the next one.
+    wait: f32 = 0.6
+    rng: Noise
+}
+
+pub fn Stutter.new(sr: f32) -> Stutter { Stutter { line: DelayLine.new((0.3 * sr).to_u64()), rng: Noise.new(0x51a7_7e12) } }
+
+/// `amount` (0..1) sets how often it happens.
+pub fn Stutter.process(mut s: Stutter, x: f32, amount: f32, talking: bool, sr: f32) -> f32 {
+    if s.left == 0 {
+        s.line.push(x)
+        if talking {
+            s.wait -= 1.0 / sr
+            if s.wait <= 0.0 {
+                s.len = ((0.045 + 0.08 * s.rng.unit()) * sr).to_u64()
+                s.left = s.len * (2 + (s.rng.unit() * 3.99).to_u64())
+                s.pos = 0
+                s.wait = (1.7 - 1.4 * std.f32.clamp(amount, 0.0, 1.0)) * (0.5 + s.rng.unit())
+            }
+        }
+        let fade = std.f32.min(s.back.to_f32() / SEAM.to_f32(), 1.0)
+        s.back = std.num.min(s.back + 1, SEAM)
+        return x * fade
+    }
+    // replay what was heard `len` samples ago, and remember it so it comes round again
+    let y = s.line.tap(s.len - 1)
+    s.line.push(y)
+    let k = s.pos % s.len
+    let edge = std.f32.min(std.num.min(k, s.len - k).to_f32() / SEAM.to_f32(), 1.0)
+    // the first time round, the live voice fades out as the repeat fades in
+    let live = if s.pos < SEAM { 1.0 - s.pos.to_f32() / SEAM.to_f32() } else { 0.0 }
+    s.pos += 1
+    s.left -= 1
+    if s.left == 0 { s.back = 0 }
+    y * edge + x * live
+}
+
+pub fn Stutter.clear(mut s: Stutter) {
+    s.line.clear()
+    s.left = 0
+    s.back = SEAM
+    s.wait = 0.6
+}
+
+/// A resonant filter that sweeps up and down: "wah-wah". It can follow a steady wobble or the
+/// loudness of your voice (each word opens it).
+pub struct Wah {
+    ic1: f32 = 0.0, ic2: f32 = 0.0
+    a1: f32 = 0.0, a2: f32 = 0.0, a3: f32 = 0.0
+    count: u64 = 0
+    phase: f32 = 0.0
+    follow: f32 = 0.0
+}
+
+/// `hz` is the wobble speed; 0 follows the voice's `level` instead. Returns only the wah.
+pub fn Wah.process(mut w: Wah, x: f32, hz: f32, level: f32, sr: f32) -> f32 {
+    if w.count == 0 {
+        // retune every 16 samples: plenty for a sweep, and keeps the maths cheap
+        w.count = 16
+        let open: f32 = 0.0
+        if hz > 0.0 {
+            w.phase = std.f32.fract(w.phase + 16.0 * hz / sr)
+            open = 0.5 - 0.5 * std.f32.cos(TAU * w.phase)
+        } else {
+            let target = std.f32.min(level * 9.0, 1.0)
+            w.follow += (target - w.follow) * (if target > w.follow { 0.2 } else { 0.02 })
+            open = w.follow
+        }
+        let g = std.f32.tan(PI * 320.0 * octaves(3.1 * open) / sr)
+        w.a1 = 1.0 / (1.0 + g * (g + 1.0 / 4.5))
+        w.a2 = g * w.a1
+        w.a3 = g * w.a2
+    }
+    w.count -= 1
+    let v3 = x - w.ic2
+    let v1 = w.a1 * w.ic1 + w.a2 * v3
+    let v2 = w.ic2 + w.a2 * w.ic1 + w.a3 * v3
+    w.ic1 = 2.0 * v1 - w.ic1
+    w.ic2 = 2.0 * v2 - w.ic2
+    v1 * 1.6
+}
+
+pub fn Wah.clear(mut w: Wah) {
+    w.ic1 = 0.0
+    w.ic2 = 0.0
+    w.follow = 0.0
+    w.count = 0
+}
+
+/// The pops and crackle of an old record or a bad cable.
+pub struct Crackle { rng: Noise, pop: f32 = 0.0, tone: f32 = 0.0 }
+
+pub fn Crackle.new() -> Crackle { Crackle { rng: Noise.new(0x0c4a_c41e) } }
+
+/// `amount` 0..1 sets how many pops a second (up to about 40).
+pub fn Crackle.sample(mut c: Crackle, amount: f32, sr: f32) -> f32 {
+    if c.rng.unit() < 40.0 * amount / sr { c.pop = c.rng.sample() }
+    c.pop *= 0.82
+    // a little body, so they sound like vinyl rather than digital clicks
+    c.tone += (c.pop - c.tone) * 0.45
+    c.tone
+}

@@ -1,0 +1,638 @@
+/// The app's state, and everything that can happen to it. Drawing is in `loudmouth.ui`.
+namespace loudmouth.app
+
+pub enum Target { StopAll, Sound(str), VoiceToggle, Voice(str), VoiceNext, VoicePrevious, VoiceList }
+
+pub enum Popup {
+    Nothing
+    /// A pad's right-click menu.
+    Pad { name: str, x: f32, y: f32 }
+    Volume { name: str, x: f32, y: f32 }
+    Voice { id: str, x: f32, y: f32 }
+}
+
+pub enum Dialog {
+    Nothing
+    /// "Press a key".
+    Capture { target: Target, subject: str, after_crop: bool }
+    Rename { name: str }
+    Remove { name: str }
+    Close
+    /// The clip editor; what it shows is in `App.crop`.
+    Crop
+}
+
+/// The clip editor.
+pub struct Crop {
+    path: str, name: str, fallback: str
+    loading: bool = true, saving: bool = false
+    problem: str = ""
+    data: Vec<i16> = [], low: Vec<i16> = [], high: Vec<i16> = []
+    /// Frames in the file, the part picked, and the part on screen.
+    n: u64 = 0, from: f64 = 0.0, to: f64 = 0.0, view: f64 = 0.0, span: f64 = 1.0
+    /// What the mouse is dragging: 0 nothing, 1 the start, 2 the end, 3 the whole part, 4 a new part.
+    drag: u64 = 0, grip: f64 = 0.0, press_x: f32 = 0.0, moved: bool = false
+    /// Where in the file the preview started.
+    heard_from: f64 = 0.0
+    fade: bool = true
+    from_text: str = "", to_text: str = ""
+}
+
+pub struct Toast { text: str, color: u32, until: u64 }
+
+/// A board sound as far as it has been read.
+pub struct Sound { name: str, key: u64, changed: u64, ready: bool = false, problem: str = "" }
+struct Flash { name: str, until: u64 }
+
+/// What the in-game card should show.
+pub struct Card {
+    name: str, blurb: str, on: bool, accent: u32
+    /// The quick-switch list; empty shows just the voice.
+    rows: Vec<str> = [], row_keys: Vec<str> = []
+    current: Option<u64> = .None
+    hint: str = ""
+    /// How long to stay up, in milliseconds; 0 stays until hidden.
+    stay: u64 = 0
+}
+
+pub struct App {
+    cfg: Config = Config {}
+    dir: str
+    voices: Vec<loudmouth.voice.Preset>
+    names: Vec<str> = [], sounds: Vec<Sound> = []
+    /// Sounds to play as soon as they are read.
+    impatient: Vec<str> = []
+    mics: Vec<loudmouth.audio.Device> = [], speakers: Vec<loudmouth.audio.Device> = []
+    default_mic: str = "", default_speaker: str = ""
+    mic: str = "", out: str = "", mon: str = ""
+    mic_open: bool = false, out_open: bool = false, mon_open: bool = false
+    /// Loudmouth has made the cable Windows' default microphone.
+    mic_taken: bool = false
+    settings_open: bool = false, voice_page: bool = false
+    search: str = ""
+    status: str = "", status_color: u32 = 0x9097ab
+    toast: Option<Toast> = .None
+    pill: str = "Starting…", pill_color: u32 = 0x9097ab, live: bool = false
+    flashes: Vec<Flash> = []
+    popup: Popup = .Nothing, dialog: Dialog = .Nothing
+    /// Keys already held when "Press a key" opened: they don't count until they are let go.
+    held: Vec<u32> = []
+    new_name: str = "", name_problem: str = "", name_fresh: bool = false
+    crop: Crop = Crop { path: "", name: "", fallback: "" }
+    /// Songs waiting for the clip editor.
+    songs: Vec<str> = []
+    /// When to write the settings, in milliseconds; 0 for no need.
+    save_at: u64 = 0
+    autostart: bool = false
+    meter: f32 = 0.0
+    playing: Vec<loudmouth.audio.Playing> = []
+    /// How far the preview is, plus one.
+    preview: u64 = 0
+    /// The quick-switch list is being kept on screen in the game.
+    list_open: bool = false
+    now: u64 = 0
+    hwnd: u64 = 0
+    log: str = ""
+    // things for the main loop to do
+    asks: Vec<loudmouth.audio.Command> = [], jobs: Vec<Job> = []
+    new_voice: bool = true, new_hotkeys: bool = false, look_again: bool = false, reopen: bool = false
+    give_back_mic: bool = false
+    pick: Option<u64> = .None
+    minimize: bool = false, quit: bool = false
+    card: Option<Card> = .None, hide_card: bool = false
+}
+
+const CONNECT_HINT: str = "In Discord, games and meetings choose “CABLE Output (VB-Audio Virtual Cable)” as your microphone. Keep Loudmouth open (minimized is fine)."
+const TAKEN_HINT: str = "Loudmouth is your Windows microphone while it's open: apps set to “Default” hear you. Close Loudmouth and they get your normal mic back."
+
+const GRAY: u32 = 0x9097ab
+const INFO: u32 = 0xeceef5
+const GREEN: u32 = 0x22c55e
+const AMBER: u32 = 0xf59e0b
+const RED: u32 = 0xf43f5e
+
+pub fn App.say(mut a: App, text: str, color: u32, ms: u64) { a.toast = .Some(Toast { text: text.clone(), color, until: a.now + ms }) }
+pub fn App.note(mut a: App, text: str) needs { loudmouth.win.Win } {
+    if a.log.len() < 200_000 { a.log.push("${loudmouth.win.unix_time()} $text\r\n") }
+    let _ = loudmouth.win.write_all("${a.dir}\\loudmouth.log", bytes_of(a.log))
+}
+
+pub fn App.sounds_dir(a: App) -> str { "${a.dir}\\sounds" }
+pub fn App.sound_path(a: App, name: str) -> str { "${a.dir}\\sounds\\$name" }
+
+pub fn App.save_soon(mut a: App) { a.save_at = a.now + 600 }
+pub fn App.save_now(mut a: App) needs { loudmouth.win.Win } {
+    a.save_at = 0
+    if !loudmouth.win.write_safely("${a.dir}\\config.json", bytes_of(a.cfg.text())) { a.note("couldn't save the settings") }
+}
+
+// ------------------------------------------------------------------ sounds
+
+/// Looks at the sounds folder again, and reads whatever is new or changed.
+pub fn App.reload(mut a: App) needs { loudmouth.win.Win } {
+    let names: Vec<str> = []
+    for f in loudmouth.win.files_in(a.sounds_dir()) { if is_audio_file(f) { names.push(f.clone()) } }
+    let settings: Vec<SoundSettings> = []
+    let sounds: Vec<Sound> = []
+    for n in names {
+        settings.push(if a.cfg.sound(n) is .Some(i) { a.cfg.sounds[i].clone() } else { SoundSettings { file: n.clone() } })
+        let changed = loudmouth.win.changed_at(a.sound_path(n))
+        let known = false
+        for s in a.sounds {
+            if s.name == n && s.changed == changed {
+                sounds.push(s.clone())
+                known = true
+            }
+        }
+        if !known {
+            sounds.push(Sound { name: n.clone(), key: sound_key(n), changed })
+            a.jobs.push(.Load { name: n.clone(), path: a.sound_path(n) })
+        }
+    }
+    for s in a.sounds {
+        let still = false
+        for n in names { if n == s.name { still = true } }
+        if !still { a.asks.push(.Drop { key: s.key }) }
+    }
+    a.cfg.sounds = settings
+    a.sounds = sounds
+    a.names = names
+    a.new_hotkeys = true
+    a.save_now()
+}
+
+pub fn App.sound(a: App, name: str) -> Option<u64> {
+    for i in 0..a.sounds.len() { if a.sounds[i].name == name { return .Some(i) } }
+    .None
+}
+
+pub fn App.volume_of(a: App, name: str) -> i64 { if a.cfg.sound(name) is .Some(i) { a.cfg.sounds[i].volume } else { 100 } }
+
+pub fn App.play(mut a: App, name: str) {
+    let .Some(i) = a.sound(name) else { return }
+    if a.sounds[i].problem.len() > 0 { return }
+    if !a.out_open && !a.mon_open {
+        a.say("Nothing to play on: open the audio setup and pick your devices.", AMBER, 4000)
+        return
+    }
+    a.flashes.push(Flash { name: name.clone(), until: a.now + 120 })
+    if !a.sounds[i].ready {
+        a.impatient.push(name.clone())
+        return
+    }
+    a.asks.push(.Play { key: a.sounds[i].key, gain: a.volume_of(name).to_f32() / 100.0 })
+}
+
+pub fn App.stop_all(mut a: App) {
+    a.impatient.clear()
+    a.asks.push(.StopAll)
+}
+
+pub fn App.set_volume(mut a: App, name: str, v: i64) {
+    if a.cfg.sound(name) is .Some(i) {
+        a.cfg.sounds[i].volume = std.num.clamp(v, 0, 200)
+        a.asks.push(.Gain { key: sound_key(name), gain: a.cfg.sounds[i].volume.to_f32() / 100.0 })
+        a.save_soon()
+    }
+}
+
+pub fn App.flashing(a: App, name: str) -> bool {
+    for f in a.flashes { if f.name == name && f.until > a.now { return true } }
+    false
+}
+
+/// How far a sound has played (0..1), if it is playing.
+pub fn App.progress(a: App, name: str) -> Option<f32> {
+    let key = sound_key(name)
+    for p in a.playing { if p.key == key && p.len > 0 { return .Some(std.f32.min(p.pos.to_f32() / p.len.to_f32(), 1.0)) } }
+    .None
+}
+
+/// Gives a sound a new name. Answers what is wrong with it, or "".
+pub fn App.rename(mut a: App, name: str, typed: str) -> str needs { loudmouth.win.Win } {
+    let new = typed.trim()
+    if new.len() == 0 || new == display_name(name) { return "" }
+    if has_forbidden(new) { return "A name can't contain < > : \" / \\ | ? *" }
+    let file = "${clean_name(new)}${extension(name)}"
+    if lower(file) != lower(name) && loudmouth.win.exists(a.sound_path(file)) { return "There's already a sound with that name." }
+    if !loudmouth.win.rename(a.sound_path(name), a.sound_path(file)) { return "Couldn't rename it. Is another program using the file?" }
+    if a.cfg.sound(name) is .Some(i) { a.cfg.sounds[i].file = file }
+    a.reload()
+    ""
+}
+
+pub fn App.remove(mut a: App, name: str) needs { loudmouth.win.Win } {
+    a.stop_all()
+    if loudmouth.win.recycle(a.sound_path(name)) {
+        a.reload()
+        a.say("Removed ${display_name(name)}.", GREEN, 4000)
+    } else { a.say("Couldn't remove that file.", RED, 4000) }
+}
+
+// ------------------------------------------------------------------ the clip editor
+
+pub fn App.open_editor(mut a: App, path: str, name: str) {
+    a.popup = .Nothing
+    a.dialog = .Crop
+    a.crop = Crop { path: path.clone(), name: name.clone(), fallback: name.clone() }
+    a.jobs.push(.Edit { path: path.clone() })
+}
+
+/// A name with something added, shortened first so all of it fits in a file name.
+pub fn with_ending(name: str, ending: str) -> str {
+    let out: Vec<u8> = []
+    let room = 78 - ending.len()
+    let n: u64 = 0
+    for c in name.chars() {
+        if n >= room { break }
+        push_char(mut out, c)
+        n += 1
+    }
+    "${text_of(out).trim()}$ending"
+}
+
+/// Opens the next song waiting for the editor, unless a dialog is open.
+pub fn App.next_song(mut a: App) {
+    let free = a.dialog is .Nothing
+    if !free || a.songs.len() == 0 { return }
+    let path = a.songs[0].clone()
+    a.songs = a.songs.slice(1, a.songs.len())
+    a.open_editor(path, with_ending(display_name(file_name(path)), " (clip)"))
+}
+
+// ------------------------------------------------------------------ hotkeys
+
+pub fn App.capture(mut a: App, target: Target, subject: str, after_crop: bool) needs { loudmouth.win.Win } {
+    a.popup = .Nothing
+    a.dialog = .Capture { target: target.clone(), subject: subject.clone(), after_crop }
+    a.held = loudmouth.win.held_keys()
+    // let go of our own hotkeys, so they can be picked again
+    a.new_hotkeys = true
+}
+
+pub fn App.capturing(a: App) -> bool { a.dialog is .Capture { .. } }
+
+fn same_target(a: Target, b: Target) -> bool {
+    match a {
+        .StopAll => b is .StopAll
+        .VoiceToggle => b is .VoiceToggle
+        .VoiceNext => b is .VoiceNext
+        .VoicePrevious => b is .VoicePrevious
+        .VoiceList => b is .VoiceList
+        .Sound(x) => if b is .Sound(y) { x == y } else { false }
+        .Voice(x) => if b is .Voice(y) { x == y } else { false }
+    }
+}
+
+/// Gives a hotkey to something, or takes it away. A key combination belongs to one thing only.
+pub fn App.assign(mut a: App, target: Target, hk: Option<Hotkey>) needs { loudmouth.win.Win } {
+    if hk is .Some(k) {
+        for s in mut a.cfg.sounds { if s.hotkey == .Some(k) { s.hotkey = .None } }
+        if a.cfg.stop_hotkey == .Some(k) { a.cfg.stop_hotkey = .None }
+        if a.cfg.voice_hotkey == .Some(k) { a.cfg.voice_hotkey = .None }
+        if a.cfg.voice_next_hotkey == .Some(k) { a.cfg.voice_next_hotkey = .None }
+        if a.cfg.voice_prev_hotkey == .Some(k) { a.cfg.voice_prev_hotkey = .None }
+        if a.cfg.overlay_hotkey == .Some(k) { a.cfg.overlay_hotkey = .None }
+        a.cfg.voice_hotkeys.retain { v => v.hotkey != k }
+    }
+    let what: str = ""
+    match target {
+        .StopAll => {
+            a.cfg.stop_hotkey = hk
+            what = "Stop all"
+        }
+        .VoiceToggle => {
+            a.cfg.voice_hotkey = hk
+            what = "Voice changer on/off"
+        }
+        .VoiceNext => {
+            a.cfg.voice_next_hotkey = hk
+            what = "Next voice"
+        }
+        .VoicePrevious => {
+            a.cfg.voice_prev_hotkey = hk
+            what = "Previous voice"
+        }
+        .VoiceList => {
+            a.cfg.overlay_hotkey = hk
+            what = "Show the voice list in game"
+        }
+        .Sound(name) => {
+            if a.cfg.sound(name) is .Some(i) { a.cfg.sounds[i].hotkey = hk }
+            what = display_name(name)
+        }
+        .Voice(id) => {
+            a.cfg.voice_hotkeys.retain { v => v.id != id }
+            if hk is .Some(k) { a.cfg.voice_hotkeys.push(VoiceKey { id: id.clone(), hotkey: k }) }
+            what = a.voices[loudmouth.voice.index_of(a.voices, id)].name.clone()
+        }
+    }
+    a.new_hotkeys = true
+    a.save_now()
+    if hk is .Some(k) { a.say("${loudmouth.win.hotkey_text(k)} → $what", GREEN, 4000) }
+}
+
+/// Every hotkey there is, in the order they are numbered.
+pub fn App.hotkeys(a: App) -> Vec<(Hotkey, Target)> {
+    let out: Vec<(Hotkey, Target)> = []
+    if a.capturing() { return out }
+    for s in a.cfg.sounds { if s.hotkey is .Some(k) { out.push((k, .Sound(s.file.clone()))) } }
+    if a.cfg.stop_hotkey is .Some(k) { out.push((k, .StopAll)) }
+    if a.cfg.voice_hotkey is .Some(k) { out.push((k, .VoiceToggle)) }
+    for v in a.cfg.voice_hotkeys { out.push((v.hotkey, .Voice(v.id.clone()))) }
+    if a.cfg.voice_next_hotkey is .Some(k) { out.push((k, .VoiceNext)) }
+    if a.cfg.voice_prev_hotkey is .Some(k) { out.push((k, .VoicePrevious)) }
+    if a.cfg.overlay_hotkey is .Some(k) { out.push((k, .VoiceList)) }
+    out
+}
+
+pub fn App.pressed(mut a: App, t: Target) needs { loudmouth.win.Win } {
+    match t {
+        .Sound(name) => a.play(name)
+        .StopAll => a.stop_all()
+        _ => a.voice_hotkey(t)
+    }
+}
+
+// ------------------------------------------------------------------ voices
+
+pub fn App.preset(a: App) -> u64 { loudmouth.voice.index_of(a.voices, a.cfg.voice.preset) }
+
+/// Something about the voice changed: use it and remember it.
+pub fn App.voice_changed(mut a: App) needs { loudmouth.win.Win } {
+    a.new_voice = true
+    // the list on top of the game follows along
+    if a.list_open { a.card = .Some(a.make_card(true, 0)) }
+    a.save_soon()
+}
+
+pub fn App.use_voice(mut a: App, id: str) needs { loudmouth.win.Win } {
+    a.cfg.voice.preset = id.clone()
+    a.cfg.voice.enabled = true
+    a.voice_changed()
+}
+
+pub fn App.starred(a: App, id: str) -> bool {
+    for f in a.cfg.voice_favorites { if f == id { return true } }
+    false
+}
+
+pub fn App.toggle_star(mut a: App, id: str) {
+    if a.starred(id) { a.cfg.voice_favorites.retain { f => f != id } } else { a.cfg.voice_favorites.push(id.clone()) }
+    a.save_soon()
+}
+
+pub fn App.voice_key(a: App, id: str) -> Option<Hotkey> {
+    for v in a.cfg.voice_hotkeys { if v.id == id { return .Some(v.hotkey) } }
+    .None
+}
+
+/// The voices "next" and "previous" step through: the starred ones, or all of them.
+pub fn App.cycle(a: App) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for f in a.cfg.voice_favorites { if loudmouth.voice.exists(a.voices, f) { out.push(loudmouth.voice.index_of(a.voices, f)) } }
+    if out.len() == 0 { for i in 0..a.voices.len() { out.push(i) } }
+    out
+}
+
+/// The one after (or before) `now`, going round; the first (or last) when it isn't among them.
+fn step(ids: [u64], now: u64, forward: bool) -> u64 {
+    let n = ids.len()
+    if n == 0 { return now }
+    for i in 0..n { if ids[i] == now { return ids[(if forward { i + 1 } else { i + n - 1 }) % n] } }
+    if forward { ids[0] } else { ids[n - 1] }
+}
+
+fn App.voice_hotkey(mut a: App, t: Target) needs { loudmouth.win.Win } {
+    let ids = a.cycle()
+    let now = a.preset()
+    let stepped = false
+    match t {
+        .VoiceList => {
+            // nothing about the voice changes: only the list comes or goes
+            a.list_open = !a.list_open
+            if a.list_open { a.card = .Some(a.make_card(true, 0)) } else { a.hide_card = true }
+            return
+        }
+        .VoiceNext | .VoicePrevious => {
+            let among = false
+            for i in ids { if i == now { among = true } }
+            // from "off", the first press brings back the voice you had
+            if a.cfg.voice.enabled || !among { a.cfg.voice.preset = a.voices[step(ids, now, t is .VoiceNext)].id.clone() }
+            a.cfg.voice.enabled = true
+            stepped = true
+        }
+        .Voice(id) => {
+            if a.cfg.voice.enabled && a.cfg.voice.preset == id { a.cfg.voice.enabled = false } else if loudmouth.voice.exists(a.voices, id) {
+                a.cfg.voice.preset = id.clone()
+                a.cfg.voice.enabled = true
+            }
+        }
+        _ => a.cfg.voice.enabled = !a.cfg.voice.enabled
+    }
+    let on = a.cfg.voice.enabled
+    a.asks.push(.Preview { key: loudmouth.audio.BLIP, data: blip(on), gain: 1.0 })
+    a.voice_changed()
+    if a.list_open { a.card = .Some(a.make_card(true, 0)) } else if a.cfg.overlay_on { a.card = .Some(a.make_card(stepped, if stepped { 2600 } else { 1800 })) }
+    a.say(if on { "Voice changer on: ${a.voices[a.preset()].name}" } else { "Voice changer off" }, INFO, 2500)
+}
+
+/// Two short tones in the headphones: rising for on, falling for off.
+fn blip(on: bool) -> Vec<i16> {
+    let out: Vec<i16> = []
+    let len: u64 = 3360
+    for note in 0..2u64 {
+        let hz: f32 = if (note == 1) == on { 990.0 } else { 660.0 }
+        for i in 0..len {
+            let fade = std.f32.min(std.num.min(i, len - i).to_f32() / 384.0, 1.0)
+            let s = (0.22 * 32767.0 * fade * std.f32.sin(6.2831855 * std.f32.fract(hz * i.to_f32() / 48000.0))).to_i16()
+            out.push(s)
+            out.push(s)
+        }
+    }
+    out
+}
+
+/// The in-game card for the voice in use; `list` adds the quick-switch voices under it.
+pub fn App.make_card(a: App, list: bool, stay: u64) -> Card needs { loudmouth.win.Win } {
+    let at = a.preset()
+    let v = a.voices[at].clone()
+    let c = Card {
+        name: v.name.clone(), blurb: if a.cfg.voice.enabled { v.blurb.clone() } else { "Voice changer off: your normal voice" }
+        on: a.cfg.voice.enabled, accent: loudmouth.ui.TILE_COLORS[v.category.color_index()], stay
+    }
+    if list {
+        for i in a.cycle() {
+            if i == at { c.current = .Some(c.rows.len()) }
+            c.rows.push(a.voices[i].name.clone())
+            c.row_keys.push(if a.voice_key(a.voices[i].id) is .Some(k) { loudmouth.win.hotkey_text(k) } else { "" })
+        }
+    }
+    let parts: [str; 3] = ["Previous:", "Next:", "On/off:"]
+    let keys: [Option<Hotkey>; 3] = [a.cfg.voice_prev_hotkey, a.cfg.voice_next_hotkey, a.cfg.voice_hotkey]
+    for i in 0..3u64 {
+        if keys[i] is .Some(k) {
+            if c.hint.len() > 0 { c.hint.push("   ·   ") }
+            c.hint.push("${parts[i]} ${loudmouth.win.hotkey_text(k)}")
+        }
+    }
+    c
+}
+
+// ------------------------------------------------------------------ devices
+
+fn device_id(list: [loudmouth.audio.Device], name: str) -> str {
+    if name.len() > 0 { for d in list { if d.name == name { return d.id.clone() } } }
+    ""
+}
+
+fn has(list: [loudmouth.audio.Device], name: str) -> bool { device_id(list, name).len() > 0 }
+
+fn first_real(list: [loudmouth.audio.Device], preferred: str) -> str {
+    if preferred.len() > 0 && !lower(preferred).contains("cable") { return preferred.clone() }
+    for d in list { if !lower(d.name).contains("cable") { return d.name.clone() } }
+    ""
+}
+
+/// Picks the devices to use from the ones there are and the ones used last time.
+pub fn App.choose_devices(mut a: App) {
+    let cable: str = ""
+    for d in a.speakers { if cable.len() == 0 && loudmouth.audio.is_cable_input(d.name) { cable = d.name.clone() } }
+    a.mic = if has(a.mics, a.cfg.mic_device) { a.cfg.mic_device.clone() } else { first_real(a.mics, a.default_mic) }
+    // anything but the cable here means nobody hears you, so the cable wins once it exists
+    a.out = if has(a.speakers, a.cfg.out_device) && (cable.len() == 0 || loudmouth.audio.is_cable_input(a.cfg.out_device)) { a.cfg.out_device.clone() } else { cable }
+    a.mon = if has(a.speakers, a.cfg.mon_device) { a.cfg.mon_device.clone() } else { first_real(a.speakers, a.default_speaker) }
+    a.reopen = true
+}
+
+/// Asks the audio thread to open the chosen devices.
+pub fn App.start_audio(mut a: App) needs { loudmouth.win.Win } {
+    a.cfg.mic_device = a.mic.clone()
+    a.cfg.out_device = a.out.clone()
+    a.cfg.mon_device = a.mon.clone()
+    a.save_now()
+    let mic = if lower(a.mic).contains("cable") { "" } else { device_id(a.mics, a.mic) }
+    let mon = if a.mon == a.out { "" } else { device_id(a.speakers, a.mon) }
+    a.asks.push(.Open { mic, out: device_id(a.speakers, a.out), mon })
+}
+
+/// The audio thread has opened what it could: say how things stand.
+pub fn App.audio_opened(mut a: App, mic: bool, out: bool, mon: bool, problems: [str]) {
+    a.mic_open = mic && out
+    a.out_open = out
+    a.mon_open = mon
+    let sends = loudmouth.audio.is_cable_input(a.out)
+    let all: Vec<str> = []
+    if a.out.len() == 0 {
+        all.push("The virtual cable isn't installed: install VB-Cable, restart the PC, then click “Refresh devices”. Sounds still play in your headset meanwhile.")
+    } else if !sends { all.push("“Send to” isn't the virtual cable, so games and Discord won't hear you.") }
+    if lower(a.mic).contains("cable") { all.push("Your microphone can't be a CABLE device (it would echo forever): pick your headset mic.") }
+    for p in problems { all.push(p.clone()) }
+    a.live = false
+    if problems.len() > 0 {
+        a.pill = "Audio problem"
+        a.pill_color = RED
+    } else if a.out.len() == 0 {
+        a.pill = "Virtual cable missing"
+        a.pill_color = AMBER
+    } else if !sends {
+        a.pill = "Not sending to CABLE"
+        a.pill_color = AMBER
+    } else {
+        a.pill = "Live"
+        a.pill_color = GREEN
+        a.live = true
+    }
+    if all.len() == 0 { a.calm_status() } else {
+        a.status = ""
+        for p in all {
+            if a.status.len() > 0 { a.status.push("  •  ") }
+            a.status.push(p)
+        }
+        a.status_color = if problems.len() > 0 { RED } else { AMBER }
+        a.settings_open = true
+    }
+}
+
+pub fn App.calm_status(mut a: App) {
+    a.status = if a.mic_taken { TAKEN_HINT } else { CONNECT_HINT }
+    a.status_color = GRAY
+}
+
+pub fn App.audio_lost(mut a: App, why: str) {
+    a.pill = "Audio problem"
+    a.pill_color = RED
+    a.live = false
+    a.say("$why Click “Refresh devices” in the audio setup once it's back.", RED, 8000)
+}
+
+/// Background work has finished.
+pub fn App.work_done(mut a: App, move d: Done) needs { loudmouth.win.Win } {
+    match move d {
+        .Loaded { name, changed, data, level, why } => {
+            let .Some(i) = a.sound(name) else { return }
+            if a.sounds[i].changed != changed { return }
+            if why.len() > 0 {
+                a.sounds[i].problem = why.clone()
+                a.note("can't read $name: $why")
+                return
+            }
+            a.sounds[i].ready = true
+            a.asks.push(.Load { key: a.sounds[i].key, data: move data, level })
+            let wanted = false
+            for n in a.impatient { if n == name { wanted = true } }
+            if wanted {
+                a.impatient.retain { n => n != name }
+                a.asks.push(.Play { key: a.sounds[i].key, gain: a.volume_of(name).to_f32() / 100.0 })
+            }
+        }
+        .Added { added, songs, skipped, problem } => {
+            if problem.len() > 0 { a.say(problem, RED, 4000) }
+            if added > 0 {
+                a.reload()
+                a.say("Added $added sound${if added == 1 { "" } else { "s" }}. Right-click one to give it a hotkey.", GREEN, 4000)
+            } else if skipped > 0 && songs.len() == 0 { a.say("Only audio files can be added (wav, mp3, ogg, flac, aiff).", AMBER, 4000) }
+            for s in songs { a.songs.push(s.clone()) }
+            a.next_song()
+        }
+        .Opened { path, data, low, high, why } => {
+            let editing = a.dialog is .Crop
+            if !editing || a.crop.path != path { return }
+            a.crop.loading = false
+            a.crop.problem = why
+            a.crop.n = data.len() / 2
+            a.crop.data = move data
+            a.crop.to = a.crop.n.to_f64()
+            a.crop.span = a.crop.n.to_f64()
+            if a.crop.to > LONG_SOUND_SECONDS * 48000.0 {
+                // five seconds from where the sound first gets going, past a silent start
+                let top: i32 = 0
+                for i in 0..low.len() { top = std.num.max(top, std.num.max(-(low[i].to_i32()), high[i].to_i32())) }
+                let at: u64 = 0
+                for i in 0..low.len() {
+                    if std.num.max(-(low[i].to_i32()), high[i].to_i32()) * 10 >= top * 3 {
+                        at = i * BLOCK
+                        break
+                    }
+                }
+                a.crop.from = at.to_f64()
+                a.crop.to = std.f64.min(a.crop.from + 240_000.0, a.crop.n.to_f64())
+            }
+            a.crop.low = move low
+            a.crop.high = move high
+        }
+        .Saved { file, why } => {
+            if why.len() > 0 {
+                a.crop.saving = false
+                a.say("Couldn't save the clip: $why.", RED, 5000)
+                return
+            }
+            a.asks.push(.Stop { key: loudmouth.audio.PREVIEW })
+            a.dialog = .Nothing
+            a.reload()
+            a.say("Added “${display_name(file)}” to the board.", GREEN, 4000)
+            a.capture(.Sound(file.clone()), "for “${display_name(file)}”  (Esc to skip)", true)
+        }
+        .Note { text } => if text.len() > 0 { a.note(text) }
+    }
+}

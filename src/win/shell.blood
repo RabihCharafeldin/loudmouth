@@ -1,0 +1,198 @@
+/// Loudmouth's place in Windows: the Start menu, starting at sign-in, the Recycle Bin, folders.
+namespace loudmouth.win
+
+const CLSID_SHELL_LINK: [u32; 4] = [0x00021401, 0x00000000, 0x000000C0, 0x46000000]
+const IID_SHELL_LINK: [u32; 4] = [0x000214F9, 0x00000000, 0x000000C0, 0x46000000]
+const IID_PERSIST_FILE: [u32; 4] = [0x0000010B, 0x00000000, 0x000000C0, 0x46000000]
+const IID_PROPERTY_STORE: [u32; 4] = [0x886D8EEB, 0x44468CF2, 0xBACD028D, 0x99CFBD1D]
+/// The property that ties a shortcut to the program's taskbar button.
+const KEY_APP_ID: [u32; 5] = [0x9F4C2855, 0x4B399F79, 0xD4E1D0A8, 0xF3D5E12D, 5]
+const APP_ID: str = "Loudmouth.Soundboard"
+/// Run with this, the program only makes sure it's in the Start menu, then ends.
+pub const START_MENU_FLAG: str = "--add-to-start-menu"
+
+/// Gives the program its own taskbar identity.
+pub fn set_app_id() needs { Win } { let _ = Win.app_id(wide(APP_ID)) }
+
+/// Puts (or keeps) a "Loudmouth" shortcut in the Start menu, so Windows search finds it.
+/// Answers 0 when it was written, 3 when it was already right, and 1 when it failed.
+pub fn add_to_start_menu() -> u32 needs { Win, Com, std.Unsafe } {
+    let folder: Vec<u16> = Vec.filled(1024, 0)
+    if Win.known_folder(0, 2 | 0x8000, 0, 0, mut folder) < 0 { return 1 }
+    let _ = Win.com_init(0, 2)
+    let result = write_shortcut("${narrow(folder)}\\Loudmouth.lnk", exe_path())
+    Win.com_done()
+    result
+}
+
+fn write_shortcut(link: str, exe: str) -> u32 needs { Win, Com, std.Unsafe } {
+    let shell: u64 = 0
+    if Win.com_create(CLSID_SHELL_LINK, 0, 1, IID_SHELL_LINK, mut shell) < 0 || shell == 0 { return 1 }
+    defer { release(shell) }
+    let file: u64 = 0
+    if Com.query(method(shell, 0), shell, IID_PERSIST_FILE, mut file) < 0 || file == 0 { return 1 }
+    defer { release(file) }
+    if exists(link) && Com.text2(method(file, 5), file, wide(link), 0) >= 0 {
+        let now: Vec<u16> = Vec.filled(2048, 0)
+        if Com.get_text(method(shell, 3), shell, mut now, 2048, 0, 0) >= 0 && loudmouth.app.lower(narrow(now)) == loudmouth.app.lower(exe) { return 3 }
+    }
+    let ok = Com.text1(method(shell, 20), shell, wide(exe)) >= 0
+    ok = Com.text1(method(shell, 9), shell, wide(loudmouth.app.folder_of(exe))) >= 0 && ok
+    ok = Com.text2(method(shell, 17), shell, wide(exe), 0) >= 0 && ok
+    let _ = Com.text1(method(shell, 7), shell, wide("Soundboard and voice changer for games and calls"))
+    let store: u64 = 0
+    if Com.query(method(shell, 0), shell, IID_PROPERTY_STORE, mut store) >= 0 && store != 0 {
+        // a "property variant" holding text: its kind (31), then the address
+        let id = wide(APP_ID)
+        let value: Vec<u64> = [31, Win.addr16(id, 0, 0), 0]
+        if Com.set_property(method(store, 6), store, KEY_APP_ID, value) >= 0 { let _ = Com.call0(method(store, 7), store) }
+        keep(id)
+        release(store)
+    }
+    ok = Com.text2(method(file, 6), file, wide(link), 1) >= 0 && ok
+    if ok { 0 } else { 1 }
+}
+
+/// Starts this program again, without waiting for it.
+pub fn start_self(arg: str) needs { Win } {
+    let cmd = wide("\"${exe_path()}\" $arg")
+    let p = ProcessInfo {}
+    if Win.start_process(0, mut cmd, 0, 0, 0, 0, 0, 0, StartupInfo {}, mut p) == 0 { return }
+    let _ = Win.close(p.process)
+    let _ = Win.close(p.thread)
+}
+
+/// Runs this program again with one argument and waits for it; answers its exit code.
+pub fn run_self(arg: str) -> u32 needs { Win } {
+    let cmd = wide("\"${exe_path()}\" $arg")
+    let p = ProcessInfo {}
+    if Win.start_process(0, mut cmd, 0, 0, 0, 0x0800_0000, 0, 0, StartupInfo {}, mut p) == 0 { return 99 }
+    let _ = Win.wait_one(p.process, 20000)
+    let code: u32 = 98
+    let _ = Win.exit_code(p.process, mut code)
+    let _ = Win.close(p.process)
+    let _ = Win.close(p.thread)
+    code
+}
+
+/// Opens a folder, a web page or a program with whatever Windows uses for it.
+pub fn open(what: str) needs { Win } { let _ = Win.shell_open(0, 0, wide(what), 0, 0, 5) }
+
+pub fn open_with(program: str, args: str) needs { Win } {
+    let a = wide(args)
+    let _ = Win.shell_open(0, 0, wide(program), Win.addr16(a, 0, 0), 0, 5)
+    keep(a)
+}
+
+/// Shows a file selected in Explorer.
+pub fn show_in_folder(path: str) needs { Win } { open_with("explorer.exe", "/select,\"$path\"") }
+/// Opens Windows' list of microphones.
+pub fn open_microphones() needs { Win } { open_with("control.exe", "mmsys.cpl,,1") }
+
+/// Moves a file to the Recycle Bin.
+pub fn recycle(path: str) -> bool needs { Win } {
+    let from = wide(path)
+    from.push(0)
+    let op = ShellFileOp { func: 3, from: Win.addr16(from, 0, 0), flags: 0x40 | 0x10 | 0x4 | 0x400 }
+    let ok = Win.file_op(mut op) == 0 && op.aborted == 0
+    keep(from)
+    ok
+}
+
+const RUN_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+const CURRENT_USER: i64 = -2147483647
+
+pub fn autostart_enabled() -> bool needs { Win } {
+    let key: u64 = 0
+    if Win.reg_open(CURRENT_USER, wide(RUN_KEY), 0, 1, mut key) != 0 { return false }
+    let found = Win.reg_query(key, wide("Loudmouth"), 0, 0, 0, 0) == 0
+    let _ = Win.reg_close(key)
+    found
+}
+
+/// Adds or removes Loudmouth from the programs Windows starts at sign-in.
+pub fn set_autostart(on: bool) -> bool needs { Win } {
+    let key: u64 = 0
+    if Win.reg_open(CURRENT_USER, wide(RUN_KEY), 0, 2, mut key) != 0 { return false }
+    let rc: i32 = 0
+    if on {
+        let value = wide("\"${exe_path()}\" --minimized")
+        rc = Win.reg_set(key, wide("Loudmouth"), 0, 1, value, (value.len() * 2).to_u32())
+    } else {
+        rc = Win.reg_delete(key, wide("Loudmouth"))
+        if rc == 2 { rc = 0 }
+    }
+    let _ = Win.reg_close(key)
+    rc == 0
+}
+
+/// Makes sure this is the only copy running. If there is another, brings it to the front.
+pub fn claim_single_instance() -> bool needs { Win } {
+    let _ = Win.mutex(0, 0, wide("Local\\LoudmouthSoundboard"))
+    if Win.last_error() != 183 { return true }
+    let h = Win.find_window(wide("LoudmouthWindow"), 0)
+    if h != 0 {
+        if Win.iconic(h) != 0 { let _ = Win.show(h, 9) }
+        let _ = Win.set_foreground(h)
+    }
+    false
+}
+
+/// A key's name in the person's keyboard layout.
+pub fn layout_key_name(vk: u32) -> str needs { Win } {
+    let scan = Win.scan_code(vk, 0)
+    if scan == 0 { return "Key $vk" }
+    let buf: Vec<u16> = Vec.filled(64, 0)
+    if Win.key_text((scan << 16).to_i32(), mut buf, 64) <= 0 { return "Key $vk" }
+    narrow(buf)
+}
+
+pub fn hotkey_text(hk: loudmouth.app.Hotkey) -> str needs { Win } {
+    let name = loudmouth.app.key_name(hk.vk)
+    if name.len() == 0 { name = layout_key_name(hk.vk) }
+    let mods = loudmouth.app.mods_text(hk.mods)
+    if mods.len() == 0 { name } else { "$mods+$name" }
+}
+
+fn down(vk: u32) -> bool needs { Win } { Win.key_state(vk.to_i32()) < 0 }
+
+/// The modifier keys held right now, as hotkey flags.
+pub fn held_modifiers() -> u32 needs { Win } {
+    let m: u32 = 0
+    if down(0x11) { m = m | loudmouth.app.MOD_CONTROL }
+    if down(0x12) { m = m | loudmouth.app.MOD_ALT }
+    if down(0x10) { m = m | loudmouth.app.MOD_SHIFT }
+    if down(0x5B) || down(0x5C) { m = m | loudmouth.app.MOD_WIN }
+    m
+}
+
+/// Every other key held right now.
+pub fn held_keys() -> Vec<u32> needs { Win } {
+    let out: Vec<u32> = []
+    for vk in 8..255u32 { if !loudmouth.app.is_modifier(vk) && down(vk) { out.push(vk) } }
+    out
+}
+
+/// The text on the clipboard.
+pub fn clipboard_text(h: u64) -> str needs { Win } {
+    if Win.open_clipboard(h) == 0 { return "" }
+    let block = Win.clipboard(13)
+    let out: str = ""
+    if block != 0 {
+        let p = Win.global_lock(block)
+        out = text_at(p)
+        let _ = Win.global_unlock(block)
+    }
+    let _ = Win.close_clipboard()
+    out
+}
+
+/// The program's arguments, without its own name.
+pub fn has_argument(arg: str) -> bool needs { Win } { text_at(Win.command_line()).contains(arg) }
+
+/// Seconds since 1970, for the log.
+pub fn unix_time() -> u64 needs { Win } {
+    let t: u64 = 0
+    Win.file_time(mut t)
+    t / 10_000_000 - 11_644_473_600
+}

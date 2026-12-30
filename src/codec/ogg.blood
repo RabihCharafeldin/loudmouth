@@ -1,0 +1,73 @@
+/// The Ogg container: pages of a stream joined back into packets.
+namespace loudmouth.codec
+
+pub struct OggStream {
+    packets: Vec<Vec<u8>>
+    /// The position the last page says it ends at, in samples.
+    end: u64
+}
+
+fn is_ogg_page(d: [u8], i: u64) -> bool { i + 27 <= d.len() && d[i] == 0x4F && d[i + 1] == 0x67 && d[i + 2] == 0x67 && d[i + 3] == 0x53 }
+
+fn le32(d: [u8], i: u64) -> u32 {
+    byte_at(d, i) | (byte_at(d, i + 1) << 8) | (byte_at(d, i + 2) << 16) | (byte_at(d, i + 3) << 24)
+}
+
+fn le64(d: [u8], i: u64) -> u64 { le32(d, i).to_u64() | (le32(d, i + 4).to_u64() << 32) }
+
+/// Where the last page of the first stream says the audio ends, without reading everything.
+pub fn ogg_end(d: [u8]) -> u64 {
+    let end: u64 = 0
+    let i: u64 = 0
+    while is_ogg_page(d, i) {
+        let segments = d[i + 26].to_u64()
+        let size: u64 = 27 + segments
+        for s in 0..segments { size += byte_at(d, i + 27 + s).to_u64() }
+        let granule = le64(d, i + 6)
+        if granule != std.u64.MAX { end = granule }
+        i += size
+    }
+    end
+}
+
+/// Reads the packets of the first stream that starts with `magic`.
+pub fn read_ogg(d: [u8], magic: [u8]) -> Option<OggStream> {
+    let serial: Option<u32> = .None
+    let packets: Vec<Vec<u8>> = []
+    let part: Vec<u8> = []
+    let end: u64 = 0
+    let i: u64 = 0
+    while i + 27 <= d.len() {
+        if !is_ogg_page(d, i) {
+            i += 1
+            continue
+        }
+        let segments = d[i + 26].to_u64()
+        let body = i + 27 + segments
+        let size: u64 = 0
+        for s in 0..segments { size += byte_at(d, i + 27 + s).to_u64() }
+        if body + size > d.len() { size = d.len().saturating_sub(body) }
+        let id = le32(d, i + 14)
+        if serial.is_none() && size >= magic.len() && d[body..(body + magic.len())] == magic { serial = .Some(id) }
+        if serial == .Some(id) {
+            // a page that doesn't continue a packet drops whatever was left unfinished
+            if (d[i + 5] & 1) == 0 { part = [] }
+            let at = body
+            for s in 0..segments {
+                let n = byte_at(d, i + 27 + s).to_u64()
+                let to = std.num.min(at + n, d.len())
+                part.push_bytes(d[std.num.min(at, to)..to])
+                at += n
+                if n < 255 {
+                    packets.push(move part)
+                    part = []
+                }
+            }
+            let granule = le64(d, i + 6)
+            if granule != std.u64.MAX { end = granule }
+        }
+        i = body + size
+    }
+    if serial.is_none() { return .None }
+    .Some(OggStream { packets, end })
+}

@@ -1,0 +1,320 @@
+/// The voice changer. It runs on the audio thread, between the mic and everything it is sent to,
+/// so the game (and your headphones, if you want) hear the changed voice.
+///
+/// Switching to a different voice crossfades through your plain voice for a few milliseconds, so
+/// it never clicks.
+namespace loudmouth.voice
+
+/// 10 ms crossfades.
+const FADE_STEP: f32 = 0.0020833334
+/// The pitch plan is worked out again every this many samples.
+const CONTROL: u64 = 32
+
+/// Keeps every voice about as loud as your plain voice, whatever the effects do to the level.
+struct LevelMatch { input: f32 = 0.0, output: f32 = 0.0, gain: f32 = 1.0, coef: f32, glide: f32 }
+
+fn LevelMatch.process(mut m: LevelMatch, dry: f32, wet: f32, talking: bool) -> f32 {
+    if talking {
+        m.input += (dry * dry - m.input) * m.coef
+        m.output += (wet * wet - m.output) * m.coef
+        if m.output > 0.000000001 && m.input > 0.000000001 {
+            // -16 dB .. +12 dB
+            let target = std.f32.clamp(std.f32.sqrt(m.input / m.output), 0.16, 4.0)
+            m.gain += (target - m.gain) * m.glide
+        }
+    }
+    wet * m.gain
+}
+
+/// Everything after the mic: one sample in, one sample out.
+pub struct Chain {
+    sr: f32
+    current: Params = Params {}
+    pending: Option<Params> = .None
+    on: bool = false
+    /// 0 = plain voice, 1 = fully changed.
+    mix: f32 = 0.0
+    /// The effects' memory holds old audio and must be cleared before they're heard again.
+    stale: bool = true
+    detector: Detector
+    gate: f32 = 0.0
+    hiss_level: f32 = 0.0
+    talk_time: u64 = 0
+    /// Samples since you stopped talking, for the radio "beep, kssh".
+    tail: Option<u64> = .None
+    noise: Noise
+    beep: Phase = Phase {}
+    stutter: Stutter
+    vibrato: ModDelay
+    /// The wobble grows from nothing after a switch, so its delay doesn't start with a step.
+    vibrato_in: f32 = 0.0
+    /// Chorus, echo and reverb start empty; what goes into them swells up instead of banging in.
+    tail_in: f32 = 0.0
+    tracker: PitchTracker
+    tuner: Tuner
+    formant_ratio: f32 = 1.0
+    control: u64 = 0
+    grains: Grains
+    harm1: PitchShifter
+    harm2: PitchShifter
+    vocoder: Vocoder
+    /// The vocoder's lowest note when it follows your voice.
+    voc_root: f32 = 130.0
+    wah: Wah = Wah {}
+    crackle: Crackle
+    robot: Spectral
+    whisper: Spectral
+    aligned_dry: DelayLine
+    ring: Phase = Phase {}
+    crusher: Crusher = Crusher {}
+    /// High-pass (twice), low-pass (twice), resonance, bass and treble, in that order.
+    eq: [Biquad; 7] = [Biquad {}, Biquad {}, Biquad {}, Biquad {}, Biquad {}, Biquad {}, Biquad {}]
+    chorus: ModDelay
+    tremolo: Phase = Phase {}
+    echo: Echo
+    reverb: Reverb
+    /// Removes any offset from zero the effects leave behind.
+    dc_in: f32 = 0.0
+    dc_out: f32 = 0.0
+    level_match: LevelMatch
+}
+
+pub fn Chain.new(sr: f32) -> Chain {
+    Chain {
+        sr, detector: Detector.new(sr), noise: Noise.new(0x00c0_ffee), stutter: Stutter.new(sr)
+        vibrato: ModDelay.new((0.02 * sr).to_u64()), tracker: PitchTracker.new(sr), tuner: Tuner.new(), grains: Grains.new()
+        harm1: PitchShifter.new(sr), harm2: PitchShifter.new(sr), vocoder: Vocoder.new(sr), crackle: Crackle.new()
+        robot: Spectral.new(), whisper: Spectral.new(), aligned_dry: DelayLine.new(N + 4)
+        chorus: ModDelay.new((0.05 * sr).to_u64()), echo: Echo.new(sr.to_u64()), reverb: Reverb.new(sr)
+        level_match: LevelMatch { coef: 1.0 - fade_coef(400.0, sr), glide: 1.0 - fade_coef(250.0, sr) }
+    }
+}
+
+/// Chooses a voice. Call it between blocks; it does nothing when nothing changed.
+pub fn Chain.set(mut c: Chain, on: bool, p: Params) {
+    c.on = on
+    let wanted = match c.pending {
+        .Some(q) => q
+        .None => c.current
+    }
+    if p == wanted { return }
+    // Silent effects, or the same voice with a slider moved: change it in place.
+    // Anything else fades out first (see `process`).
+    if c.mix <= 0.0 || (p.id == c.current.id && p.layout() == c.current.layout()) {
+        c.pending = .None
+        c.apply(p)
+    } else { c.pending = .Some(p) }
+}
+
+fn Chain.apply(mut c: Chain, p: Params) {
+    let sr = c.sr
+    let pass = Biquad {}
+    let hp = if p.highpass > 0.0 { Biquad.highpass(sr, p.highpass, 0.707) } else { pass }
+    let lp = if p.lowpass > 0.0 { Biquad.lowpass(sr, p.lowpass, 0.707) } else { pass }
+    c.eq[0].retune(hp)
+    c.eq[1].retune(if p.steep { hp } else { pass })
+    c.eq[2].retune(lp)
+    c.eq[3].retune(if p.steep { lp } else { pass })
+    c.eq[4].retune(if p.peak_db != 0.0 { Biquad.peaking(sr, p.peak_hz, p.peak_q, p.peak_db) } else { pass })
+    c.eq[5].retune(if p.bass_db != 0.0 { Biquad.low_shelf(sr, 250.0, p.bass_db) } else { pass })
+    c.eq[6].retune(if p.treble_db != 0.0 { Biquad.high_shelf(sr, 4000.0, p.treble_db) } else { pass })
+    c.formant_ratio = semitone_ratio(p.formant)
+    c.current = p
+}
+
+fn Chain.reset(mut c: Chain) {
+    c.detector.clear()
+    // open, and it closes gently if nobody is talking: starting shut would put a hard edge into
+    // the pitch shifters' memory, heard as a click a moment later
+    c.gate = 1.0
+    c.hiss_level = 0.0
+    c.talk_time = 0
+    c.tail = .None
+    c.stutter.clear()
+    c.vibrato_in = 0.0
+    c.tail_in = 0.0
+    c.tracker.clear()
+    c.tuner.clear()
+    c.control = 0
+    c.grains.clear()
+    c.harm1.clear()
+    c.harm2.clear()
+    c.vocoder.clear()
+    c.wah.clear()
+    c.robot.clear()
+    c.whisper.clear()
+    for f in mut c.eq { f.clear() }
+    c.chorus.clear()
+    c.echo.clear()
+    c.reverb.clear()
+    c.dc_in = 0.0
+    c.dc_out = 0.0
+    c.level_match.input = 0.0
+    c.level_match.output = 0.0
+    c.level_match.gain = 1.0
+    c.stale = false
+}
+
+pub fn Chain.process(mut c: Chain, x: f32) -> f32 {
+    if c.mix <= 0.0 {
+        if c.pending is .Some(p) {
+            c.pending = .None
+            c.apply(p)
+            c.stale = true
+        }
+        if !c.on {
+            c.stale = true
+            // keep the effects' memory current, so they start cleanly
+            c.vibrato.feed(x)
+            c.grains.feed(x)
+            c.robot.feed(x)
+            c.whisper.feed(x)
+            c.aligned_dry.push(x)
+            c.harm1.feed(x)
+            c.harm2.feed(x)
+            return x
+        }
+        if c.stale { c.reset() }
+    }
+    if c.on && c.pending.is_none() {
+        c.mix = std.f32.min(c.mix + FADE_STEP, 1.0)
+    } else {
+        c.mix = std.f32.max(c.mix - FADE_STEP, 0.0)
+    }
+    let wet = c.run(x)
+    x + (wet - x) * c.mix
+}
+
+fn Chain.run(mut c: Chain, x: f32) -> f32 {
+    let p = c.current
+    let sr = c.sr
+    let level = c.detector.process(x)
+    let talking = c.detector.talking
+
+    let s = x
+    if p.gate {
+        // opens in a millisecond, closes gently, so word endings trail off instead of being cut
+        if c.detector.open { c.gate += (1.0 - c.gate) * 0.02 } else { c.gate -= c.gate * 0.0004 }
+        s *= c.gate
+    }
+    if p.glitch > 0.0 { s = c.stutter.process(s, p.glitch, talking, sr) }
+    if p.vibrato > 0.0 {
+        let depth = vibrato_depth(p.vibrato, p.vibrato_hz, sr)
+        c.vibrato_in = std.f32.min(c.vibrato_in + 10.0 / sr, 1.0)
+        s = c.vibrato.process(s, (depth + 2.0) * c.vibrato_in, depth * c.vibrato_in, p.vibrato_hz, 0.0, sr)
+    } else { c.vibrato.feed(s) }
+
+    // work out what the pitch should do, a few hundred times a second
+    if p.listens_for_pitch() {
+        c.tracker.feed(s)
+        if c.control == 0 {
+            c.control = CONTROL
+            c.tuner.update(p, c.tracker.period, sr, CONTROL.to_f32())
+            if c.tuner.out_hz > 0.0 { c.voc_root = c.tuner.out_hz }
+        }
+        c.control -= 1
+    }
+
+    // pitch and size, plus any extra voices
+    let v = s
+    if p.reshapes_pitch() {
+        v = c.grains.process(s, c.tracker.period, c.tuner.ratio, c.formant_ratio)
+    } else { c.grains.feed(s) }
+    let voices: f32 = 1.0
+    if p.harm1_level > 0.0 {
+        v += p.harm1_level * c.harm1.process(s, semitone_ratio(p.harm1))
+        voices += p.harm1_level
+    } else { c.harm1.feed(s) }
+    if p.harm2_level > 0.0 {
+        v += p.harm2_level * c.harm2.process(s, semitone_ratio(p.harm2))
+        voices += p.harm2_level
+    } else { c.harm2.feed(s) }
+    if voices > 1.0 { v /= std.f32.sqrt(voices) }
+
+    // these remember what they hear for a while, so they get the same crossfade as the output
+    v = x + (v - x) * c.mix
+    if p.robot > 0.0 || p.whisper > 0.0 {
+        let total = std.f32.max(p.robot + p.whisper, 1.0)
+        let r = p.robot / total
+        let w = p.whisper / total
+        c.aligned_dry.push(v)
+        let out = c.aligned_dry.tap(N) * (1.0 - r - w)
+        if r > 0.0 { out += r * c.robot.process(v, sr / std.f32.max(p.robot_hz, 20.0)) } else { c.robot.feed(v) }
+        if w > 0.0 { out += w * c.whisper.process(v, 0.0) } else { c.whisper.feed(v) }
+        v = out
+    } else {
+        c.robot.feed(v)
+        c.whisper.feed(v)
+        c.aligned_dry.push(v)
+    }
+    if p.vocoder > 0.0 {
+        let root = if p.vocoder_hz > 0.0 { p.vocoder_hz } else { std.f32.clamp(c.voc_root, 55.0, 520.0) }
+        let sung = c.vocoder.process(v, root, p.vocoder_chord, sr)
+        v += (sung - v) * std.f32.min(p.vocoder, 1.0)
+    }
+    if p.ring > 0.0 { v *= 1.0 - p.ring + p.ring * c.ring.sine(p.ring_hz, sr) }
+    v = drive(v, p.drive)
+    if p.crush_bits >= 1.0 || p.crush_every > 1.0 { v = c.crusher.process(v, p.crush_bits, p.crush_every) }
+    if p.wah > 0.0 { v += (c.wah.process(v, p.wah_hz, level, sr) - v) * std.f32.min(p.wah, 1.0) }
+
+    // radio hiss and record crackle while talking, then "beep, kssh" when you stop
+    if p.hiss > 0.0 || p.crackle > 0.0 {
+        if talking { c.hiss_level += (1.0 - c.hiss_level) * 0.003 } else { c.hiss_level -= c.hiss_level * 0.0005 }
+        if p.hiss > 0.0 { v += c.noise.sample() * p.hiss * 0.3 * c.hiss_level }
+        if p.crackle > 0.0 { v += c.crackle.sample(p.crackle, sr) * 0.35 * c.hiss_level }
+    }
+    if p.squelch || p.beep { v += c.radio_tail(talking, p.beep, p.squelch) }
+
+    for f in mut c.eq { v = f.process(v) }
+
+    let ms = sr / 1000.0
+    c.tail_in = std.f32.min(c.tail_in + 25.0 / sr, 1.0)
+    let swell = c.tail_in
+    if p.chorus > 0.0 {
+        let wet = c.chorus.process(v * swell, p.chorus_ms * ms, p.chorus_depth_ms * ms, p.chorus_hz, std.f32.clamp(p.chorus_feedback, 0.0, 0.9), sr)
+        v = v * (1.0 - 0.5 * p.chorus) + wet * p.chorus
+    }
+    if p.tremolo > 0.0 { v *= 1.0 - p.tremolo * (0.5 - 0.5 * c.tremolo.sine(p.tremolo_hz, sr)) }
+    if p.echo > 0.0 { v += p.echo * c.echo.process(v * swell, (p.echo_ms * ms).to_u64(), std.f32.clamp(p.echo_feedback, 0.0, 0.9)) }
+    if p.reverb > 0.0 {
+        let wet = c.reverb.process(v * swell, p.reverb_size, p.reverb_damp, (p.predelay_ms * ms).to_u64())
+        v = v * (1.0 - 0.4 * p.reverb) + wet * p.reverb
+    }
+
+    // DC blocker, about 20 Hz
+    let blocked = v - c.dc_in + 0.9974 * c.dc_out
+    c.dc_in = v
+    c.dc_out = blocked
+    v = c.level_match.process(x, blocked, talking)
+    // gentle safety clip above -1 dB
+    let size = std.f32.abs(v)
+    if size > 0.89 { v = std.f32.copysign(0.89 + 0.11 * std.f32.tanh((size - 0.89) / 0.11), v) }
+    if std.f32.is_finite(v) { v } else { 0.0 }
+}
+
+/// The sounds a radio makes when you let go of the button.
+fn Chain.radio_tail(mut c: Chain, talking: bool, beep: bool, squelch: bool) -> f32 {
+    let sr = c.sr
+    if talking {
+        c.talk_time += 1
+        c.tail = .None
+        return 0.0
+    }
+    if c.talk_time > (0.25 * sr).to_u64() { c.tail = .Some(0) }
+    c.talk_time = 0
+    let .Some(t) = c.tail else { return 0.0 }
+    c.tail = .Some(t + 1)
+    let beep_len: u64 = if beep { (0.08 * sr).to_u64() } else { 0 }
+    let squelch_len: u64 = if squelch { (0.14 * sr).to_u64() } else { 0 }
+    if t < beep_len {
+        let fade = std.f32.min(std.num.min(t, beep_len - t).to_f32() / (0.004 * sr), 1.0)
+        return 0.12 * fade * c.beep.sine(1400.0, sr)
+    }
+    let u = t - beep_len
+    if u < squelch_len {
+        let decay = 1.0 - u.to_f32() / squelch_len.to_f32()
+        return 0.25 * decay * decay * c.noise.sample()
+    }
+    c.tail = .None
+    0.0
+}

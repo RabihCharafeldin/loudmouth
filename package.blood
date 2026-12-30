@@ -1,0 +1,31 @@
+/// Loudmouth: a soundboard and voice changer that talks through your microphone.
+Package {
+    name: "loudmouth"
+    version: "3.0.0"
+    entry: "loudmouth.main"
+    deps: [Dep { name: "flac" }]
+    windows: Windows { icon: "assets/loudmouth.ico", product: "Loudmouth", description: "Loudmouth", company: "Rabih Charafeldin", copyright: "Rabih Charafeldin" }
+    ffi: .Some { value: Ffi {
+        symbols: [
+            "@indirect", "lm_*", "AddFontMemResourceEx", "AdjustWindowRectExForDpi", "AvSetMmThreadCharacteristicsW", "BeginPaint", "CloseClipboard",
+            "CloseHandle", "CoCreateInstance", "CoInitializeEx", "CoTaskMemFree", "CoUninitialize", "CopyFileW", "CreateCompatibleDC",
+            "CreateDIBSection", "CreateDirectoryW", "CreateEventW", "CreateFileW", "CreateFontW", "CreateMutexW", "CreateProcessW",
+            "CreateWindowExW", "DefWindowProcW", "DeleteDC", "DeleteFileW", "DeleteObject", "DestroyWindow", "DispatchMessageW", "DragAcceptFiles",
+            "DragFinish", "DragQueryFileW", "DrawTextW", "DwmSetWindowAttribute", "EndPaint", "ExitProcess", "FindClose", "FindFirstFileW",
+            "FindNextFileW", "FindWindowW", "GdiFlush", "GetAsyncKeyState", "GetClientRect", "GetClipboardData", "GetCommandLineW",
+            "GetCurrentThreadId", "GetDC", "GetDpiForSystem", "GetDpiForWindow", "GetEnvironmentVariableW", "GetExitCodeProcess",
+            "GetFileAttributesExW", "GetFileAttributesW", "GetFileSizeEx", "GetForegroundWindow", "GetKeyNameTextW", "GetLastError", "GetMessageW",
+            "GetModuleFileNameW", "GetModuleHandleW", "GetMonitorInfoW", "GetOpenFileNameW", "GetSystemTimeAsFileTime", "GetTextMetricsW",
+            "GetTickCount64", "GetWindowLongPtrW", "GetWindowPlacement", "GetWindowRect", "GlobalAlloc", "GlobalFree", "GlobalLock", "GlobalUnlock",
+            "IsIconic", "IsZoomed", "LoadCursorW", "LoadImageW", "MapVirtualKeyW", "MonitorFromRect", "MonitorFromWindow", "MoveFileExW",
+            "MsgWaitForMultipleObjects", "OpenClipboard", "PeekMessageW", "PostMessageW", "PostQuitMessage", "PostThreadMessageW", "ReadFile",
+            "RegCloseKey", "RegDeleteValueW", "RegOpenKeyExW", "RegQueryValueExW", "RegSetValueExW", "RegisterClassExW", "RegisterHotKey",
+            "ReleaseCapture", "ReleaseDC", "SHFileOperationW", "SHGetFolderPathW", "ScreenToClient", "SelectObject", "SendMessageW", "SetBkMode",
+            "SetCapture", "SetCurrentProcessExplicitAppUserModelID", "SetCursor", "SetDIBitsToDevice", "SetEnvironmentVariableW", "SetEvent",
+            "SetForegroundWindow", "SetProcessDpiAwarenessContext", "SetStdHandle", "SetTextColor", "SetWindowLongPtrW", "SetWindowPos",
+            "ShellExecuteW", "ShowWindow", "Sleep", "TrackMouseEvent", "TranslateMessage", "UnregisterHotKey", "UpdateLayeredWindow",
+            "WaitForMultipleObjects", "WaitForSingleObject", "WriteFile", "lstrlenW", "memcpy",
+        ]
+        windows: Link { libs: ["user32", "gdi32", "kernel32", "shell32", "comdlg32", "advapi32", "ole32", "dwmapi", "avrt"], ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
+    } }
+}

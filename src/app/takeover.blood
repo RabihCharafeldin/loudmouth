@@ -1,0 +1,56 @@
+/// Being Windows' default microphone while Loudmouth is open.
+namespace loudmouth.app
+
+/// Looks for the devices again.
+pub fn App.find_devices(mut a: App) needs { loudmouth.win.Win, loudmouth.win.Com, std.Unsafe } {
+    a.mics = loudmouth.audio.devices(true)
+    a.speakers = loudmouth.audio.devices(false)
+    a.default_mic = loudmouth.audio.default_device(true, false).name
+    a.default_speaker = loudmouth.audio.default_device(false, false).name
+    a.choose_devices()
+}
+
+/// Makes the cable the default microphone, remembering which one to give it back to. Apps that
+/// follow "Windows default" then hear Loudmouth while it is open.
+pub fn App.take_over_mic(mut a: App) needs { loudmouth.win.Win, loudmouth.win.Com, std.Unsafe } {
+    let now = loudmouth.audio.default_device(true, false)
+    let .Some(plan) = loudmouth.audio.plan_take_over(a.mics, now, a.mic) else { return }
+    if plan.remember is .Some(real) {
+        a.cfg.real_mic = real.id.clone()
+        a.cfg.real_mic_name = real.name.clone()
+        a.save_soon()
+    }
+    if plan.switch || loudmouth.audio.default_device(true, true).id != plan.cable.id {
+        let ok = loudmouth.audio.set_default_device(plan.cable.id, false)
+        ok = loudmouth.audio.set_default_device(plan.cable.id, true) && ok
+        if !ok {
+            a.note("couldn't make the cable the default microphone")
+            return
+        }
+        a.note("the cable is now the default microphone (was: ${a.cfg.real_mic_name})")
+    }
+    a.mic_taken = true
+    a.default_mic = plan.cable.name.clone()
+    // The cable's installer also makes it the speaker for calls, which would send the people
+    // you're talking to into your own microphone instead of your ears: put that back.
+    let normal = loudmouth.audio.default_device(false, false)
+    let calls = loudmouth.audio.default_device(false, true)
+    if normal.id.len() > 0 && loudmouth.audio.is_cable_input(calls.name) && !loudmouth.audio.is_cable_input(normal.name) {
+        if loudmouth.audio.set_default_device(normal.id, true) { a.note("calls play on ${normal.name} again instead of into the cable") }
+    }
+}
+
+/// Gives the default microphone back to your real one. Without this, apps would be left
+/// listening to a silent cable.
+pub fn App.release_mic(mut a: App) needs { loudmouth.win.Win, loudmouth.win.Com, std.Unsafe } {
+    a.mic_taken = false
+    if a.cfg.real_mic.len() == 0 { return }
+    for calls in [false, true] {
+        if loudmouth.audio.is_cable_output(loudmouth.audio.default_device(true, calls).name) && !loudmouth.audio.set_default_device(a.cfg.real_mic, calls) {
+            a.note("couldn't give the default microphone back to ${a.cfg.real_mic_name}")
+            return
+        }
+    }
+    a.default_mic = a.cfg.real_mic_name.clone()
+    a.note("the default microphone is ${a.cfg.real_mic_name} again")
+}

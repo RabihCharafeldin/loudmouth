@@ -1,0 +1,244 @@
+/// What opens on top: right-click menus, the volume popup, and the dialogs.
+namespace loudmouth.ui
+
+/// One row of a menu; an empty label draws a line.
+struct Row { icon: str, label: str, what: u64, danger: bool = false }
+
+/// Draws a menu and answers what was chosen (0 for nothing yet).
+fn menu(mut u: Ui, x: f32, y: f32, rows: [Row]) -> (u64, Box) needs { loudmouth.win.Win } {
+    let h: f32 = 12.0
+    for r in rows { h += if r.label.len() == 0 { 9.0 } else { 34.0 } }
+    let b = box(std.f32.min(x, u.w - 226.0), std.f32.max(std.f32.min(y, u.h - h - 4.0), 4.0), 222.0, h)
+    u.canvas.shadow(b, 12.0)
+    u.canvas.bordered(b, 12.0, SURFACE, BORDER, 1.0)
+    let at = b.y + 6.0
+    let chosen: u64 = 0
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        if r.label.len() == 0 {
+            u.canvas.rect(box(b.x + 14.0, at + 4.0, b.w - 28.0, 1.0), BORDER)
+            at += 9.0
+            continue
+        }
+        let row = box(b.x + 6.0, at, b.w - 12.0, 32.0)
+        let hit = u.hit(id("menu-$i"), row)
+        if hit.hovered {
+            u.cursor = HAND
+            u.canvas.round(row, 8.0, if r.danger { blend(SURFACE, BAD, 0.15) } else { TILE_HOVER }, 1.0)
+        }
+        let _ = u.text(row.x + 12.0, row.cy(), ICON_SMALL, r.icon, if r.danger { BAD } else { MUTED })
+        let _ = u.text(row.x + 38.0, row.cy(), BODY, r.label, if r.danger { BAD } else { TEXT })
+        if hit.clicked { chosen = r.what }
+        at += 34.0
+    }
+    (chosen, b)
+}
+
+fn popups(mut a: loudmouth.app.App, mut u: Ui) needs { loudmouth.win.Win } {
+    let popup = a.popup.clone()
+    if popup is .Nothing { return }
+    let was = u.layer
+    u.layer = MENU
+    let area = Box {}
+    match popup {
+        .Pad { name, x, y } => {
+            let keyed = if a.cfg.sound(name) is .Some(i) { a.cfg.sounds[i].hotkey.is_some() } else { false }
+            let rows: Vec<Row> = [Row { icon: I_PLAY, label: "Play", what: 1 }, Row { icon: I_KEYBOARD, label: if keyed { "Change hotkey…" } else { "Set hotkey…" }, what: 2 }]
+            if keyed { rows.push(Row { icon: I_X, label: "Remove hotkey", what: 3 }) }
+            rows.push(Row { icon: I_SPEAKER_HIGH, label: "Volume…", what: 4 })
+            rows.push(Row { icon: I_SCISSORS, label: "Crop / trim…", what: 5 })
+            rows.push(Row { icon: I_PENCIL_SIMPLE, label: "Rename…", what: 6 })
+            rows.push(Row { icon: I_FOLDER_OPEN, label: "Show in folder", what: 7 })
+            rows.push(Row { icon: "", label: "", what: 0 })
+            rows.push(Row { icon: I_TRASH, label: "Remove", what: 8, danger: true })
+            let (what, b) = menu(mut u, x, y, rows)
+            area = b
+            if what > 0 { a.popup = .Nothing }
+            let title = loudmouth.app.display_name(name)
+            match what {
+                1 => a.play(name)
+                2 => a.capture(.Sound(name.clone()), "for “$title”", false)
+                3 => a.assign(.Sound(name.clone()), .None)
+                4 => a.popup = .Volume { name: name.clone(), x, y }
+                5 => a.open_editor(a.sound_path(name), loudmouth.app.with_ending(title, " (trimmed)"))
+                6 => {
+                    a.dialog = .Rename { name: name.clone() }
+                    a.new_name = title.clone()
+                    a.name_problem = ""
+                    a.name_fresh = true
+                }
+                7 => loudmouth.win.show_in_folder(a.sound_path(name))
+                8 => a.dialog = .Remove { name: name.clone() }
+                _ => {}
+            }
+        }
+        .Volume { name, x, y } => {
+            let b = box(std.f32.min(x, u.w - 336.0), std.f32.max(std.f32.min(y, u.h - 134.0), 4.0), 332.0, 126.0)
+            area = b
+            u.canvas.shadow(b, 12.0)
+            u.canvas.bordered(b, 12.0, SURFACE, BORDER, 1.0)
+            let v = a.volume_of(name)
+            let _ = u.text(b.x + 16.0, b.y + 22.0, BODY_BOLD, "Volume", TEXT)
+            u.text_cut(b.x + 16.0, b.y + 42.0, b.w - 32.0, SMALL, loudmouth.app.display_name(name), MUTED)
+            let new = u.slider(id("pad-volume"), b.x + 8.0, b.y + 58.0, 260.0, v, 0, 200, 100, 5, TILE_COLORS[loudmouth.app.tile_color_index(name)])
+            let _ = u.text_right(b.right() - 14.0, b.y + 71.0, BODY_BOLD, "$new%", TEXT)
+            let link = box(b.x + 16.0, b.y + 92.0, u.width(SMALL, "Reset to 100%"), 20.0)
+            let hit = u.hit(id("volume-reset"), link)
+            if hit.hovered { u.cursor = HAND }
+            let _ = u.text(link.x, link.cy(), SMALL, "Reset to 100%", if hit.hovered { ACCENT_HOVER } else { ACCENT })
+            if hit.clicked { new = 100 }
+            if new != v { a.set_volume(name, new) }
+        }
+        .Voice { id: who, x, y } => {
+            let keyed = a.voice_key(who).is_some()
+            let custom = who == loudmouth.voice.CUSTOM
+            let changed = if custom { a.cfg.voice.custom != loudmouth.voice.CUSTOM_START } else { a.cfg.voice.tweak(who) != loudmouth.voice.Tweak {} }
+            let using = a.cfg.voice.enabled && a.cfg.voice.preset == who
+            let rows: Vec<Row> = [Row { icon: I_USER_SOUND, label: if using { "In use" } else { "Use this voice" }, what: 1 }, Row { icon: I_KEYBOARD, label: if keyed { "Change hotkey…" } else { "Set hotkey…" }, what: 2 }]
+            if keyed { rows.push(Row { icon: I_X, label: "Remove hotkey", what: 3 }) }
+            rows.push(Row { icon: I_STAR, label: if a.starred(who) { "Remove from quick switch" } else { "Add to quick switch" }, what: 4 })
+            if changed { rows.push(Row { icon: I_ARROW_COUNTER_CLOCKWISE, label: "Reset sliders", what: 5 }) }
+            let (what, b) = menu(mut u, x, y, rows)
+            area = b
+            if what > 0 { a.popup = .Nothing }
+            match what {
+                1 => a.use_voice(who)
+                2 => a.capture(.Voice(who.clone()), "for the “${a.voices[loudmouth.voice.index_of(a.voices, who)].name}” voice", false)
+                3 => a.assign(.Voice(who.clone()), .None)
+                4 => a.toggle_star(who)
+                5 => {
+                    if custom { a.cfg.voice.custom = loudmouth.voice.CUSTOM_START } else { a.cfg.voice.set_tweak(who, loudmouth.voice.Tweak {}) }
+                    a.voice_changed()
+                }
+                _ => {}
+            }
+        }
+        .Nothing => {}
+    }
+    if (u.pressed && !area.has(u.mx, u.my)) || u.take_key(27) { a.popup = .Nothing }
+    u.layer = was
+}
+
+/// Darkens the window and draws a dialog's box in the middle. Answers the box and whether the
+/// darkened part was clicked.
+fn dialog_box(mut u: Ui, w: f32, h: f32) -> (Box, bool) {
+    u.canvas.dim(0.62)
+    let b = box((u.w - w) * 0.5, std.f32.max((u.h - h) * 0.5, 6.0), w, h)
+    u.canvas.bordered(b, 18.0, SURFACE, BORDER, 1.0)
+    (b, u.pressed && !b.has(u.mx, u.my))
+}
+
+/// A row of buttons in the middle; answers which was clicked, from 1.
+fn dialog_buttons(mut u: Ui, b: Box, cy: f32, labels: [str], looks: [Look]) -> u64 needs { loudmouth.win.Win } {
+    let total: f32 = -10.0
+    for i in 0..labels.len() { total += u.pill_width("", labels[i], looks[i]) + 10.0 }
+    let x = b.cx() - total * 0.5
+    let clicked: u64 = 0
+    for i in 0..labels.len() {
+        if u.pill(id("dialog-$i"), x, cy, "", labels[i], looks[i]) { clicked = i + 1 }
+        x += u.pill_width("", labels[i], looks[i]) + 10.0
+    }
+    clicked
+}
+
+fn dialogs(mut a: loudmouth.app.App, mut u: Ui) needs { loudmouth.win.Win } {
+    let d = a.dialog.clone()
+    if d is .Nothing { return }
+    let was = u.layer
+    u.layer = DIALOG
+    match d {
+        .Capture { target, subject, after_crop } => capture_dialog(mut a, mut u, target, subject, after_crop)
+        .Rename { name } => rename_dialog(mut a, mut u, name)
+        .Remove { name } => {
+            let title = "Remove “${loudmouth.app.display_name(name)}”?"
+            let (b, away) = dialog_box(mut u, 476.0, 240.0)
+            u.text_mid(b.cx(), b.y + 52.0, ICON_BIG, I_TRASH, BAD)
+            let tw = u.width(H2, title)
+            if tw > 430.0 { u.text_cut(b.x + 22.0, b.y + 100.0, 432.0, H2, title, TEXT) } else { u.text_mid(b.cx(), b.y + 100.0, H2, title, TEXT) }
+            u.text_mid(b.cx(), b.y + 130.0, BODY, "The file goes to the Recycle Bin, so you can get it back.", MUTED)
+            let go = dialog_buttons(mut u, b, b.y + 190.0, ["Cancel", "Remove"], [PLAIN, DANGER])
+            if go == 1 || away || u.take_key(27) { a.dialog = .Nothing }
+            if go == 2 {
+                a.dialog = .Nothing
+                a.remove(name)
+            }
+        }
+        .Close => {
+            let (b, away) = dialog_box(mut u, 496.0, 250.0)
+            u.text_mid(b.cx(), b.y + 52.0, ICON_BIG, I_WARNING, WARN)
+            u.text_mid(b.cx(), b.y + 102.0, BIG, "Close Loudmouth?", TEXT)
+            u.text_mid(b.cx(), b.y + 138.0, BODY, if a.mic_taken { "Your normal microphone takes over again when it's closed." } else { "While it's closed, apps using “CABLE Output” won't hear you." }, MUTED)
+            let go = dialog_buttons(mut u, b, b.y + 198.0, ["Minimize instead", "Close"], [PRIMARY, PLAIN])
+            if go > 0 || away || u.take_key(27) { a.dialog = .Nothing }
+            if go == 1 { a.minimize = true }
+            if go == 2 { a.quit = true }
+        }
+        .Crop => crop_dialog(mut a, mut u)
+        .Nothing => {}
+    }
+    u.layer = was
+}
+
+fn capture_dialog(mut a: loudmouth.app.App, mut u: Ui, target: loudmouth.app.Target, subject: str, after_crop: bool) needs { loudmouth.win.Win } {
+    u.lively = true
+    let (b, away) = dialog_box(mut u, 476.0, 316.0)
+    u.text_mid(b.cx(), b.y + 52.0, ICON_BIG, I_KEYBOARD, ACCENT)
+    u.text_mid(b.cx(), b.y + 102.0, BIG, "Press a key", TEXT)
+    if u.width(BODY, subject) > 430.0 { u.text_cut(b.x + 22.0, b.y + 134.0, 432.0, BODY, subject, MUTED) } else { u.text_mid(b.cx(), b.y + 134.0, BODY, subject, MUTED) }
+    let mods = loudmouth.win.held_modifiers()
+    let text = if mods == 0 { "waiting…" } else { "${loudmouth.app.mods_text(mods)} + …" }
+    let w = u.width(H2, text) + 44.0
+    u.canvas.round(box(b.cx() - w * 0.5, b.y + 164.0, w, 44.0), 10.0, TILE, 1.0)
+    u.text_mid(b.cx(), b.y + 186.0, H2, text, if mods == 0 { DIM } else { TEXT })
+    u.text_mid(b.cx(), b.y + 240.0, SMALL, "Tip: number-pad keys or Ctrl / Alt combos won't clash with your game.", DIM)
+    u.text_mid(b.cx(), b.y + 260.0, SMALL, "Esc = cancel   ·   Backspace = remove hotkey", DIM)
+    let done = away
+    if loudmouth.win.Win.foreground() == a.hwnd {
+        let down = loudmouth.win.held_keys()
+        let still: Vec<u32> = []
+        let new: u32 = 0
+        for k in down {
+            let old = false
+            for h in a.held { if h == k { old = true } }
+            if old { still.push(k) } else if new == 0 { new = k }
+        }
+        a.held = still
+        if new != 0 {
+            done = true
+            if new == 8 && mods == 0 { a.assign(target, .None) } else if new != 27 || mods != 0 { a.assign(target, .Some(loudmouth.app.Hotkey { mods, vk: new })) }
+        }
+    }
+    if done {
+        a.dialog = .Nothing
+        a.new_hotkeys = true
+        if after_crop { a.next_song() }
+    }
+}
+
+fn rename_dialog(mut a: loudmouth.app.App, mut u: Ui, name: str) needs { loudmouth.win.Win } {
+    let who = id("rename")
+    if a.name_fresh {
+        // start with the whole name picked, so typing replaces it
+        let n = a.new_name.clone()
+        u.focus(who, n, true)
+        a.name_fresh = false
+    }
+    let (b, away) = dialog_box(mut u, 476.0, 288.0)
+    u.text_mid(b.cx(), b.y + 50.0, ICON_BIG, I_PENCIL_SIMPLE, ACCENT)
+    u.text_mid(b.cx(), b.y + 98.0, BIG, "Rename sound", TEXT)
+    let field = box(b.x + 28.0, b.y + 128.0, b.w - 56.0, 38.0)
+    u.canvas.bordered(field, 10.0, TILE, if u.is_typing(who) { ACCENT } else { BORDER }, 1.0)
+    let enter = u.edit(who, box(field.x + 12.0, field.y, field.w - 24.0, field.h), mut a.new_name, BODY, true, "", TEXT)
+    if a.name_problem.len() > 0 { u.text_mid(b.cx(), b.y + 184.0, SMALL, a.name_problem.clone(), BAD) }
+    let go = dialog_buttons(mut u, b, b.y + 234.0, ["Cancel", "Save"], [PLAIN, PRIMARY])
+    if go == 2 || enter {
+        a.name_problem = a.rename(name, a.new_name.clone())
+        if a.name_problem.len() == 0 {
+            a.dialog = .Nothing
+            u.blur()
+        }
+    } else if go == 1 || away || u.take_key(27) {
+        a.dialog = .Nothing
+        u.blur()
+    }
+}

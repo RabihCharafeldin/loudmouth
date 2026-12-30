@@ -1,0 +1,147 @@
+/// Slow work, done in the background: reading and saving sound files.
+namespace loudmouth.app
+
+/// Files longer than this open in the clip editor instead of going straight onto the board.
+pub const LONG_SOUND_SECONDS: f64 = 20.0
+/// The clip editor's limit.
+const MAX_EDIT_SECONDS: f64 = 1200.0
+/// Clips longer than this are saved as FLAC instead of WAV, to keep them smaller.
+const LONG_CLIP_FRAMES: u64 = 2_880_000
+/// Frames per step of the editor's overview.
+pub const BLOCK: u64 = 256
+
+pub enum Job {
+    /// Reads a board sound.
+    Load { name: str, path: str }
+    /// Copies short files onto the board and picks out the long ones (songs).
+    Add { paths: Vec<str>, dir: str }
+    /// Reads a file for the clip editor.
+    Edit { path: str }
+    /// Saves a clip under this name (without an extension).
+    Save { dir: str, name: str, data: Vec<i16> }
+    /// Makes sure the Start menu entry is right.
+    StartMenu
+}
+
+pub enum Done {
+    Loaded { name: str, changed: u64, data: Vec<i16>, level: f32, why: str }
+    Added { added: u64, songs: Vec<str>, skipped: u64, problem: str }
+    Opened { path: str, data: Vec<i16>, low: Vec<i16>, high: Vec<i16>, why: str }
+    Saved { file: str, why: str }
+    Note { text: str }
+}
+
+/// What waits to be done, and what is finished.
+pub struct Work { jobs: Vec<Job> = [], done: Vec<Done> = [], stop: bool = false }
+
+/// Takes jobs until told to stop.
+pub fn worker(work: std.sync.Mutex<Work>, wake: u64, app: u32) needs { loudmouth.win.Win } {
+    loop {
+        let (job, more, stop) = work.with { mut w =>
+            let j: Option<Job> = .None
+            if w.jobs.len() > 0 && !w.stop { j = .Some(try { w.jobs.remove(0)? } catch { std.NotFound { .. } => .StartMenu }) }
+            (j, w.jobs.len() > 0, w.stop)
+        }
+        if stop {
+            let _ = loudmouth.win.Win.set_event(wake)
+            return
+        }
+        if more { let _ = loudmouth.win.Win.set_event(wake) }
+        if job is .Some(j) {
+            let result = perform(j)
+            work.with { mut w => w.done.push(move result) }
+            let _ = loudmouth.win.Win.post_thread(app, loudmouth.win.NEWS, 0, 0)
+        } else { let _ = loudmouth.win.Win.wait_one(wake, 1000) }
+    }
+}
+
+/// Reads and decodes a file; the text says why when that fails.
+fn read_sound(path: str) -> (Vec<f32>, str) needs { loudmouth.win.Win } {
+    let .Some(bytes) = loudmouth.win.read_all(path) else { return ([], "the file can't be opened") }
+    try { (loudmouth.codec.decode_file(bytes)?, "") } catch { loudmouth.codec.Bad { why } => ([], why) }
+}
+
+fn perform(j: Job) -> Done needs { loudmouth.win.Win } {
+    match j {
+        .Load { name, path } => {
+            let changed = loudmouth.win.changed_at(path)
+            let (pcm, why) = read_sound(path)
+            .Loaded { name: name.clone(), changed, data: loudmouth.audio.to_shorts(pcm), level: loudmouth.audio.level_for(pcm), why }
+        }
+        .Add { paths, dir } => add_files(paths, dir)
+        .Edit { path } => open_for_editing(path)
+        .Save { dir, name, data } => save_clip(dir, name, data)
+        .StartMenu => {
+            let code = loudmouth.win.run_self(loudmouth.win.START_MENU_FLAG)
+            .Note { text: if code == 0 { "added Loudmouth to the Start menu" } else if code == 3 { "" } else { "couldn't add Loudmouth to the Start menu (code $code)" } }
+        }
+    }
+}
+
+fn add_files(paths: [str], dir: str) -> Done needs { loudmouth.win.Win } {
+    let files: Vec<str> = []
+    let skipped: u64 = 0
+    for p in paths {
+        if loudmouth.win.is_folder(p) {
+            for f in loudmouth.win.files_in(p) { if is_audio_file(f) { files.push("$p\\$f") } }
+        } else if is_audio_file(p) { files.push(p.clone()) } else { skipped += 1 }
+    }
+    let added: u64 = 0
+    let songs: Vec<str> = []
+    let problem: str = ""
+    for f in files {
+        // unreadable files are copied anyway; the pad then says it can't read them
+        let long = false
+        if loudmouth.win.read_all(f) is .Some(bytes) {
+            let seconds = loudmouth.codec.seconds_of(bytes) ?? 0.0
+            long = seconds > LONG_SOUND_SECONDS
+        }
+        if long {
+            songs.push(f.clone())
+            continue
+        }
+        let dest = "$dir\\${file_name(f)}"
+        if lower(dest) == lower(f) { continue }
+        if loudmouth.win.copy(f, loudmouth.win.unique_path(dest)) { added += 1 } else { problem = "Couldn't copy ${file_name(f)}." }
+    }
+    .Added { added, songs, skipped, problem }
+}
+
+fn not_opened(path: str, why: str) -> Done { .Opened { path: path.clone(), data: [], low: [], high: [], why: why.clone() } }
+
+fn open_for_editing(path: str) -> Done needs { loudmouth.win.Win } {
+    let .Some(bytes) = loudmouth.win.read_all(path) else { return not_opened(path, "the file can't be opened") }
+    let seconds = loudmouth.codec.seconds_of(bytes) ?? 0.0
+    if seconds > MAX_EDIT_SECONDS { return not_opened(path, "It's longer than 20 minutes, which is the most the editor handles.") }
+    let pcm: Vec<f32> = try { loudmouth.codec.decode_file(bytes)? } catch { loudmouth.codec.Bad { why } => return not_opened(path, why) }
+    let frames = pcm.len() / 2
+    if frames.to_f64() > MAX_EDIT_SECONDS * 48000.0 { return not_opened(path, "It's longer than 20 minutes, which is the most the editor handles.") }
+    let low: Vec<i16> = []
+    let high: Vec<i16> = []
+    let at: u64 = 0
+    while at < frames {
+        let end = std.num.min(at + BLOCK, frames)
+        let lo: f32 = 1.0
+        let hi: f32 = -1.0
+        for i in at..end {
+            let v = 0.5 * (pcm[2 * i] + pcm[2 * i + 1])
+            lo = std.f32.min(lo, v)
+            hi = std.f32.max(hi, v)
+        }
+        low.push((std.f32.clamp(lo, -1.0, 1.0) * 32767.0).to_i16())
+        high.push((std.f32.clamp(hi, -1.0, 1.0) * 32767.0).to_i16())
+        at = end
+    }
+    .Opened { path: path.clone(), data: loudmouth.audio.to_shorts(pcm), low, high, why: "" }
+}
+
+fn save_clip(dir: str, name: str, data: [i16]) -> Done needs { loudmouth.win.Win } {
+    let pcm: Vec<f32> = Vec.with_capacity(data.len())
+    for x in data { pcm.push(x.to_f32() / 32767.0) }
+    let long = data.len() / 2 > LONG_CLIP_FRAMES
+    let path = loudmouth.win.unique_path("$dir\\$name.${if long { "flac" } else { "wav" }}")
+    let bytes: Vec<u8> = []
+    if long { bytes = try { loudmouth.codec.write_flac(pcm)? } catch { loudmouth.codec.Bad { why } => return .Saved { file: "", why } } } else { bytes = loudmouth.codec.write_wav(pcm) }
+    if !loudmouth.win.write_safely(path, bytes) { return .Saved { file: "", why: "the sounds folder can't be written to" } }
+    .Saved { file: file_name(path), why: "" }
+}

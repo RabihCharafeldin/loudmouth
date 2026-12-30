@@ -5,6 +5,9 @@ sends the result into a virtual audio cable (VB-Audio "CABLE Input"); Discord, g
 apps then use "CABLE Output (VB-Audio Virtual Cable)" as their microphone and hear both. Global
 hotkeys work while a game has focus.
 
+Since version 3.0 it is written in [Blood](https://github.com/anomalyco/blood). The last Rust
+version is in the history under the tag `v2.2.0`.
+
 While Loudmouth is open it makes "CABLE Output" the Windows default microphone, and when you
 close it Windows goes back to your real one. So apps can stay on "Default": they hear you through
 Loudmouth while it runs and normally when it doesn't. If Loudmouth is opened or closed in the
@@ -16,7 +19,7 @@ format the original Python version used, so hotkeys, volumes and devices carried
 
 ## Voice changer
 
-The "Voice changer" tab changes your microphone voice on its way to the game: 96 voices in nine
+The "Voice changer" tab changes your microphone voice on its way to the game: 112 voices in nine
 groups (characters, people, creatures, sci-fi, musical, trolls and memes, game voices, radio and
 places, fun) plus a Custom voice built from sliders. Each voice has pitch, size and
 effect-strength sliders. "Hear yourself" plays your changed voice in your headphones. Give the
@@ -58,10 +61,16 @@ blocks that arrive a little early or late. The hand-off between them keeps a sma
 reserve steady, rather than dropping or skipping audio. The noise gate on the voices that have
 one learns how loud your room is, so a quiet microphone doesn't lose the ends of words.
 
+## Sound files
+
+It plays WAV, AIFF, MP3, FLAC and OGG (Vorbis). It can't read Opus, so WhatsApp voice notes
+(`.opus`) have to be converted first. Clips made in the editor are saved as WAV, or as FLAC when
+they are longer than a minute.
+
 ## Download
 
-The latest `loudmouth.exe` is on the repository's Releases page. My own settings are in
-[`my-setup/`](my-setup/).
+Ready-made programs are on the repository's Releases page; version 2 there is the Rust one. My
+own settings are in [`my-setup/`](my-setup/).
 
 ## Running it
 
@@ -70,36 +79,52 @@ Each time it starts it makes sure there's a "Loudmouth" shortcut in the Start me
 it, so Windows search finds it (`loudmouth.exe --add-to-start-menu` does only that). If it starts
 with Windows, the startup entry is pointed at it too.
 
-## Building it yourself (Windows)
+If it ever crashes, the reason is in `crash.txt` next to the program, and in `loudmouth.log` after
+the next start.
 
-1. Install Rust from <https://rustup.rs> (it offers the Visual Studio C++ build tools if needed).
-2. In this folder: `cargo build --release`
-3. The program is `target\release\loudmouth.exe`.
+## Building it yourself
 
-Set `LOUDMOUTH_DIR` to use a different folder for sounds and settings (handy for testing).
+The build runs on Linux. On a Windows PC, use WSL with Ubuntu 24.04 (`wsl --install -d
+Ubuntu-24.04`), then in there:
 
-## Checks
+1. Install Blood: see <https://github.com/anomalyco/blood#get-started>.
+2. `sudo apt install clang lld llvm mingw-w64`
+3. In this folder: `build/build.sh`
 
-```
-cargo fmt --all
-cargo clippy --all-targets -- -D warnings
-cargo test
-```
+That checks the code, runs the tests and makes `loudmouth.exe`. `build/build.sh --quick` skips
+the tests. Blood can also run on Windows itself, but building Loudmouth that way hasn't been tried.
 
-To hear (and measure) every voice on real recordings, put 48 kHz mono WAV files in a folder and run
-`cargo test --release render_every_voice -- --ignored --nocapture` with `LOUDMOUTH_RENDER_IN` set
-to that folder and `LOUDMOUTH_RENDER_OUT` to where the results should go.
+Close Loudmouth before you replace its `loudmouth.exe`. Set `LOUDMOUTH_DIR` to use a different
+folder for sounds and settings (handy for testing).
+
+Blood is young and changes between versions, so `workspace.blood` fixes the one this project uses
+and Blood offers to download it if you have another. Agree on it before moving to a newer one.
+`blood guide` has the language's own documentation.
+
+## Good to know when changing the code
+
+- New Windows calls go in `src/win/calls.blood`; run `python3 build/symbols.py` afterwards, or the
+  build refuses them.
+- A buffer whose address was given to Windows is freed after its last use in Blood. Call `keep(it)`
+  after the Windows call.
+- `std.num.clamp` and `std.f32.clamp` stop the program if the low limit is above the high one.
+- Blood counts a thread that waits inside a Windows call as busy, so every such thread needs one of
+  its own. `build/crt0.c` asks for 16.
+- A voice's `id` is what settings and hotkeys remember, so never change one.
+- The icon font holds only the icons in use. A new icon has to be added to `src/ui/icon_font.blood`.
 
 ## Layout
 
-- `src/audio/`: decoding (symphonia, plus a pure-Rust Opus decoder), loudness levelling (BS.1770),
-  the mixer, the mic hand-off between devices, the limiter, saving clips, and the device streams (cpal/WASAPI).
-- `src/audio/voice/`: the voice changer: effects (pitch tracking and pitch/size shifting, auto-tune,
-  vocoder, robot/whisper via FFT, filters, reverb, echo, chorus, ring modulation, distortion, bit
-  crusher, stutter, wah, radio noise) and the voices.
-- `src/endpoints.rs`: reads and changes the Windows default microphone and speakers.
-- `src/overlay.rs`: the in-game card: a click-through, always-on-top window drawn with GDI.
-- `src/ui/`: the egui window: board, voice changer page, volume cards, audio setup, dialogs and the clip editor.
-- `src/hotkeys.rs`: global hotkeys through `RegisterHotKey` on their own thread.
-- `src/platform.rs`: Windows bits: single instance, start with Windows, Recycle Bin, dark title bar.
-- `assets/`: the app icon and the Phosphor icon font (MIT licence).
+- `src/main.blood`: starts everything, and the main loop.
+- `src/voice/`: the voice changer: the effects, and the voices in `presets.blood`.
+- `src/audio/`: loudness levelling, the mixer, the mic hand-off between devices, the limiter, and
+  the devices (WASAPI).
+- `src/codec/`: reading WAV, AIFF, MP3, Ogg Vorbis and FLAC; saving clips.
+- `src/app/`: settings, hotkeys, the sound files and what the app does; `takeover.blood` changes the
+  Windows default microphone.
+- `src/ui/`: the window: board, voice changer page, volume cards, audio setup, dialogs, the clip
+  editor and the in-game card.
+- `src/win/`: every Windows call, the window itself, the Start menu entry, starting with Windows.
+- `vendor/flac/`: Blood's own FLAC package (MIT licence).
+- `assets/`: the app icon and the licence of the Phosphor icon font.
+- `build/`: the build script and the startup code it needs.

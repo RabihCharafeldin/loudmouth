@@ -1,0 +1,632 @@
+/// The controls: buttons, sliders, switches, tabs, drop-down lists, text boxes and scrolling.
+/// Every frame is drawn from scratch from the app's state, and each control answers on the spot
+/// whether it was used.
+namespace loudmouth.ui
+
+pub const BG: u32 = 0x0d0f14
+pub const SURFACE: u32 = 0x151821
+pub const CARD: u32 = 0x171b25
+pub const TILE: u32 = 0x1c2130
+pub const TILE_HOVER: u32 = 0x252b3c
+pub const BORDER: u32 = 0x2b3244
+pub const TEXT: u32 = 0xeceef5
+pub const MUTED: u32 = 0x9097ab
+pub const DIM: u32 = 0x5e667b
+pub const ACCENT: u32 = 0x8b5cf6
+pub const ACCENT_HOVER: u32 = 0x9d76f9
+pub const GOOD: u32 = 0x22c55e
+pub const WARN: u32 = 0xf59e0b
+pub const BAD: u32 = 0xf43f5e
+pub const WHITE: u32 = 0xffffff
+pub const PINK: u32 = 0xec4899
+pub const TILE_COLORS: [u32; 10] = [0x8b5cf6, 0xec4899, 0xf97316, 0xeab308, 0x22c55e, 0x06b6d4, 0x3b82f6, 0xf43f5e, 0x14b8a6, 0xa855f7]
+
+/// What the mouse looks like.
+pub const ARROW: u64 = 32512
+pub const HAND: u64 = 32649
+pub const SIZE_WE: u64 = 32644
+pub const CROSS: u64 = 32515
+pub const MOVE: u64 = 32646
+pub const IBEAM: u64 = 32513
+
+/// Layers: while something is open on a higher one, the lower ones don't react.
+pub const BASE: u64 = 0
+pub const MENU: u64 = 1
+pub const DIALOG: u64 = 2
+pub const LIST: u64 = 3
+
+struct Moving { id: u64, at: f32 }
+struct Scrolling { id: u64, at: f32 = 0.0, content: f32 = 0.0 }
+/// The drop-down list that is open.
+struct Open { id: u64, under: Box, options: Vec<str>, chosen: str }
+
+/// The text box being typed in.
+struct Typing { id: u64 = 0, caret: u64 = 0, anchor: u64 = 0, since: u64 = 0 }
+
+pub struct Ui {
+    canvas: Canvas = Canvas {}
+    letters: Letters
+    /// The window's size, in points.
+    w: f32 = 0.0, h: f32 = 0.0
+    // the mouse, in points
+    mx: f32 = -100.0, my: f32 = -100.0
+    down: bool = false, pressed: bool = false, released: bool = false, right: bool = false
+    /// Turns of the wheel this frame: up is positive.
+    wheel: f32 = 0.0
+    ctrl: bool = false, shift: bool = false
+    /// Characters typed and keys pressed this frame.
+    typed: Vec<u32> = [], keys: Vec<u32> = []
+    /// The first half of a character that comes in two.
+    half: u32 = 0
+    /// Milliseconds.
+    now: u64 = 0
+    /// The control that has the mouse button.
+    active: u64 = 0
+    layer: u64 = 0, top: u64 = 0
+    typing: Typing = Typing {}
+    moving: Vec<Moving> = [], scrolling: Vec<Scrolling> = []
+    list: Option<Open> = .None
+    /// The list closed with this choice: (which control, which option).
+    picked_by: u64 = 0, picked: u64 = 0
+    list_scroll: f32 = 0.0
+    tip: str = "", tip_id: u64 = 0, tip_since: u64 = 0, tip_seen: bool = false
+    cursor: u64 = 32512
+    /// Something is still moving: draw again soon.
+    lively: bool = false
+    /// What was copied to the clipboard, when Ctrl+V was pressed.
+    paste: str = ""
+}
+
+pub fn Ui.new() -> Ui needs { loudmouth.win.Win } { Ui { letters: Letters.new() } }
+
+/// A number for a control, from its name.
+pub fn id(name: str) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for b in loudmouth.app.bytes_of(name) { h = (h ^ b.to_u64()).wrapping_mul(0x0100_0000_01b3) }
+    h | 1
+}
+
+pub fn Ui.key(u: Ui, vk: u32) -> bool {
+    for k in u.keys { if k == vk { return true } }
+    false
+}
+
+/// Takes a key press, so nothing else reacts to it.
+pub fn Ui.take_key(mut u: Ui, vk: u32) -> bool {
+    let had = u.key(vk)
+    if had { u.keys.retain { k => k != vk } }
+    had
+}
+
+pub fn Ui.begin(mut u: Ui, w: i64, h: i64, scale: f32) {
+    u.canvas.resize(w, h, scale)
+    u.w = w.to_f32() / scale
+    u.h = h.to_f32() / scale
+    u.letters.frame += 1
+    u.layer = BASE
+    u.cursor = ARROW
+    u.lively = false
+    u.tip_seen = false
+    if u.list.is_some() { u.top = LIST }
+    for p in mut u.canvas.px { p = BG }
+}
+
+/// Finishes the frame: the open list and the tip go on top, and this frame's input is used up.
+pub fn Ui.end(mut u: Ui) needs { loudmouth.win.Win } {
+    u.draw_list()
+    u.draw_tip()
+    if u.released { u.active = 0 }
+    // a click anywhere else ends typing
+    u.pressed = false
+    u.released = false
+    u.right = false
+    u.wheel = 0.0
+    u.typed.clear()
+    u.keys.clear()
+    u.paste = ""
+}
+
+/// Is the mouse over this, and does it count?
+pub fn Ui.over(u: Ui, b: Box) -> bool {
+    let c = u.canvas.clip
+    let x = px(u.canvas, u.mx)
+    let y = px(u.canvas, u.my)
+    u.layer >= u.top && b.has(u.mx, u.my) && x >= c.x0 && x < c.x1 && y >= c.y0 && y < c.y1 
+}
+
+@derive(Copy)
+pub struct Hit { hovered: bool, held: bool, clicked: bool, right: bool }
+
+/// The heart of every control: what the mouse is doing to it.
+pub fn Ui.hit(mut u: Ui, who: u64, b: Box) -> Hit {
+    let over = u.over(b) && (u.active == 0 || u.active == who)
+    if over && u.pressed { u.active = who }
+    let mine = u.active == who
+    Hit { hovered: over, held: mine && u.down, clicked: mine && u.released && over, right: over && u.right }
+}
+
+/// Moves smoothly between 0 and 1 as `on` changes.
+fn Ui.ease(mut u: Ui, who: u64, on: bool) -> f32 {
+    let goal: f32 = if on { 1.0 } else { 0.0 }
+    for m in mut u.moving {
+        if m.id == who {
+            if m.at != goal {
+                m.at = if m.at < goal { std.f32.min(m.at + 0.25, goal) } else { std.f32.max(m.at - 0.25, goal) }
+                u.lively = true
+            }
+            return m.at
+        }
+    }
+    u.moving.push(Moving { id: who, at: goal })
+    goal
+}
+
+// ------------------------------------------------------------------ text
+
+/// How wide a text is, in points.
+pub fn Ui.width(mut u: Ui, f: Font, s: str) -> f32 needs { loudmouth.win.Win } {
+    let i = u.letters.run(f, s, 0.0, FREE, u.canvas.scale)
+    u.letters.runs[i].w.to_f32() / u.canvas.scale
+}
+
+fn Ui.put(mut u: Ui, i: u64, x: f32, y: f32, rgb: u32) { u.canvas.stamp(u.letters.runs[i], px(u.canvas, x), px(u.canvas, y), rgb) }
+
+/// Text with its left edge at `x`, centred on the line `cy`. Answers where it ends.
+pub fn Ui.text(mut u: Ui, x: f32, cy: f32, f: Font, s: str, rgb: u32) -> f32 needs { loudmouth.win.Win } {
+    if s.len() == 0 { return x }
+    let i = u.letters.run(f, s, 0.0, FREE, u.canvas.scale)
+    let h = u.letters.runs[i].h.to_f32() / u.canvas.scale
+    u.put(i, x, cy - h * 0.5, rgb)
+    x + u.letters.runs[i].w.to_f32() / u.canvas.scale
+}
+
+/// Text ending at `x`. Answers where it starts.
+pub fn Ui.text_right(mut u: Ui, x: f32, cy: f32, f: Font, s: str, rgb: u32) -> f32 needs { loudmouth.win.Win } {
+    let left = x - u.width(f, s)
+    let _ = u.text(left, cy, f, s, rgb)
+    left
+}
+
+pub fn Ui.text_mid(mut u: Ui, cx: f32, cy: f32, f: Font, s: str, rgb: u32) needs { loudmouth.win.Win } {
+    let _ = u.text(cx - u.width(f, s) * 0.5, cy, f, s, rgb)
+}
+
+/// Text cut to `w`, with dots when it doesn't fit.
+pub fn Ui.text_cut(mut u: Ui, x: f32, cy: f32, w: f32, f: Font, s: str, rgb: u32) needs { loudmouth.win.Win } {
+    if w < 8.0 || s.len() == 0 { return }
+    let i = u.letters.run(f, s, w, ONE_LINE, u.canvas.scale)
+    u.put(i, x, cy - u.letters.runs[i].h.to_f32() / u.canvas.scale * 0.5, rgb)
+}
+
+/// Text from the top of `y`, on up to two lines.
+pub fn Ui.text_two(mut u: Ui, x: f32, y: f32, w: f32, f: Font, s: str, rgb: u32) needs { loudmouth.win.Win } {
+    if s.len() == 0 { return }
+    let i = u.letters.run(f, s, w, 2, u.canvas.scale)
+    u.put(i, x, y, rgb)
+}
+
+/// Text wrapped to `w`, from the top of `y`. Answers how tall it is.
+pub fn Ui.para(mut u: Ui, x: f32, y: f32, w: f32, f: Font, s: str, rgb: u32) -> f32 needs { loudmouth.win.Win } {
+    if s.len() == 0 { return 0.0 }
+    let i = u.letters.run(f, s, w, WRAPPED, u.canvas.scale)
+    u.put(i, x, y, rgb)
+    u.letters.runs[i].h.to_f32() / u.canvas.scale
+}
+
+/// How tall that would be, without drawing it.
+pub fn Ui.para_height(mut u: Ui, w: f32, f: Font, s: str) -> f32 needs { loudmouth.win.Win } {
+    if s.len() == 0 { return 0.0 }
+    let i = u.letters.run(f, s, w, WRAPPED, u.canvas.scale)
+    u.letters.runs[i].h.to_f32() / u.canvas.scale
+}
+
+// ------------------------------------------------------------------ buttons
+
+@derive(Copy)
+pub struct Look { fill: u32, hover: u32, fg: u32, h: f32 = 36.0, pad: f32 = 16.0 }
+pub const PLAIN: Look = Look { fill: 0x1c2130, hover: 0x252b3c, fg: 0xeceef5 }
+pub const PRIMARY: Look = Look { fill: 0x8b5cf6, hover: 0x9d76f9, fg: 0xffffff }
+pub const DANGER: Look = Look { fill: 0xf43f5e, hover: 0xf65c77, fg: 0xffffff }
+pub fn Look.small(l: Look) -> Look { Look { h: 30.0, pad: 12.0, ..l } }
+
+const PILL_ICON: Font = Font { size: 16.0, icon: true }
+
+pub fn Ui.pill_width(mut u: Ui, icon: str, label: str, l: Look) -> f32 needs { loudmouth.win.Win } {
+    if label.len() == 0 { return l.h }
+    u.width(BODY, label) + 2.0 * l.pad + (if icon.len() > 0 { u.width(PILL_ICON, icon) + 8.0 } else { 0.0 })
+}
+
+/// A rounded button at (x, centred on cy). Without a label it is a round icon button.
+pub fn Ui.pill(mut u: Ui, who: u64, x: f32, cy: f32, icon: str, label: str, l: Look) -> bool needs { loudmouth.win.Win } {
+    let w = u.pill_width(icon, label, l)
+    let b = box(x, cy - l.h * 0.5, w, l.h)
+    let hit = u.hit(who, b)
+    if hit.hovered { u.cursor = HAND }
+    let fill = if hit.held && hit.hovered { blend(l.hover, WHITE, 0.06) } else if hit.hovered { l.hover } else { l.fill }
+    u.canvas.round(b, l.h * 0.5, fill, 1.0)
+    if label.len() == 0 { u.text_mid(b.cx(), cy, PILL_ICON, icon, l.fg) } else {
+        let at = x + l.pad
+        if icon.len() > 0 { at = u.text(at, cy, PILL_ICON, icon, l.fg) + 8.0 }
+        let _ = u.text(at, cy, BODY, label, l.fg)
+    }
+    hit.clicked
+}
+
+/// The same, ending at `x`; answers (clicked, where it starts).
+pub fn Ui.pill_right(mut u: Ui, who: u64, x: f32, cy: f32, icon: str, label: str, l: Look) -> (bool, f32) needs { loudmouth.win.Win } {
+    let left = x - u.pill_width(icon, label, l)
+    (u.pill(who, left, cy, icon, label, l), left)
+}
+
+/// Text in a small rounded box, like a key cap. Answers where it ends.
+pub fn Ui.chip(mut u: Ui, x: f32, cy: f32, s: str, fg: u32, bg: u32, pad: f32, h: f32) -> f32 needs { loudmouth.win.Win } {
+    let w = u.width(SMALL_BOLD, s) + 2.0 * pad
+    u.canvas.round(box(x, cy - h * 0.5, w, h), 7.0, bg, 1.0)
+    let _ = u.text(x + pad, cy, SMALL_BOLD, s, fg)
+    x + w
+}
+
+/// An on/off switch ending at `x`. Answers whether it was flipped.
+pub fn Ui.switch(mut u: Ui, who: u64, x: f32, cy: f32, on: bool, color: u32) -> bool {
+    let b = box(x - 40.0, cy - 11.0, 40.0, 22.0)
+    let hit = u.hit(who, b)
+    if hit.hovered { u.cursor = HAND }
+    let t = u.ease(who, on)
+    u.canvas.round(b, 11.0, blend(BORDER, color, t), 1.0)
+    u.canvas.circle(b.x + 11.0 + t * 18.0, cy, 8.0, WHITE, 1.0)
+    hit.clicked
+}
+
+/// A slider over `min..max` with a notch the knob gently snaps to. The wheel moves it by `step`.
+/// The coloured part runs from the notch when that is in the middle, else from the start.
+pub fn Ui.slider(mut u: Ui, who: u64, x: f32, y: f32, w: f32, value: i64, min: i64, max: i64, notch: i64, step: i64, color: u32) -> i64 {
+    let b = box(x, y, w, 26.0)
+    let hit = u.hit(who, b)
+    let x1 = x + 10.0
+    let x2 = x + w - 10.0
+    let cy = b.cy()
+    let span = (max - min).to_f32()
+    let v = value
+    if hit.held {
+        let at = min.to_f32() + (u.mx - x1) / std.f32.max(x2 - x1, 1.0) * span
+        if std.f32.abs(at - notch.to_f32()) < span * 0.02 { at = notch.to_f32() }
+        v = std.num.clamp(std.f32.round(at).to_i64(), min, max)
+    }
+    if hit.hovered {
+        u.cursor = HAND
+        if u.wheel != 0.0 && !u.ctrl {
+            v = std.num.clamp(v + (if u.wheel > 0.0 { step } else { -step }), min, max)
+            u.wheel = 0.0
+        }
+    }
+    let fx = x1 + (x2 - x1) * ((v - min).to_f32() / span)
+    let nx = x1 + (x2 - x1) * ((notch - min).to_f32() / span)
+    u.canvas.round(box(x1, cy - 3.0, x2 - x1, 6.0), 3.0, BORDER, 1.0)
+    let from = if min < notch && notch < max && notch != 100 { nx } else { x1 }
+    let a = std.f32.min(fx, from)
+    u.canvas.round(box(a, cy - 3.0, std.f32.max(std.f32.max(fx, from) - a, 6.0), 6.0), 3.0, color, 1.0)
+    if notch >= min && notch <= max { u.canvas.round(box(nx - 1.0, cy + 7.0, 2.0, 4.0), 1.0, DIM, 1.0) }
+    u.canvas.circle(fx, cy, if hit.hovered || hit.held { 9.0 } else { 7.0 }, WHITE, 1.0)
+    v
+}
+
+/// A page tab: lights up when chosen. Answers (clicked, where it ends).
+pub fn Ui.tab(mut u: Ui, who: u64, x: f32, cy: f32, s: str, count: str, active: bool, dot: bool) -> (bool, f32) needs { loudmouth.win.Win } {
+    let tw = u.width(H2, s)
+    let cw = if count.len() > 0 { u.width(SMALL_BOLD, count) + 16.0 } else { 0.0 }
+    let w = tw + (if cw > 0.0 { 8.0 + cw } else { 0.0 }) + (if dot { 16.0 } else { 0.0 })
+    let hit = u.hit(who, box(x, cy - 18.0, w, 36.0))
+    if hit.hovered { u.cursor = HAND }
+    let _ = u.text(x, cy - 2.0, H2, s, if active || hit.hovered { TEXT } else { MUTED })
+    let at = x + tw + 8.0
+    if cw > 0.0 { at = u.chip(at, cy - 1.0, count, MUTED, blend(BG, TEXT, 0.07), 8.0, 20.0) + 8.0 }
+    if dot { u.canvas.circle(at + 4.0, cy - 2.0, 4.5, GOOD, 1.0) }
+    if active { u.canvas.round(box(x, cy + 15.0, tw, 3.0), 1.5, ACCENT, 1.0) }
+    (hit.clicked, x + w)
+}
+
+/// Remembers a hint to show when the mouse rests here.
+pub fn Ui.hint(mut u: Ui, b: Box, s: str) {
+    if !u.over(b) { return }
+    let who = id(s)
+    if u.tip_id != who {
+        u.tip_id = who
+        u.tip_since = u.now
+        u.tip = s.clone()
+    }
+    u.tip_seen = true
+}
+
+fn Ui.draw_tip(mut u: Ui) needs { loudmouth.win.Win } {
+    if !u.tip_seen {
+        u.tip_id = 0
+        return
+    }
+    if u.now - u.tip_since < 450 || u.down {
+        u.lively = true
+        return
+    }
+    let s = u.tip.clone()
+    let w = std.f32.min(u.width(SMALL, s), 320.0)
+    let h = u.para_height(w + 2.0, SMALL, s)
+    let x = std.f32.max(std.f32.min(u.mx + 12.0, u.w - w - 28.0), 4.0)
+    let y = if u.my + 22.0 + h + 16.0 > u.h { u.my - h - 22.0 } else { u.my + 22.0 }
+    let b = box(x, y, w + 22.0, h + 14.0)
+    u.canvas.shadow(b, 8.0)
+    u.canvas.bordered(b, 8.0, SURFACE, BORDER, 1.0)
+    let _ = u.para(x + 11.0, y + 7.0, w + 2.0, SMALL, s, TEXT)
+}
+
+// ------------------------------------------------------------------ drop-down lists
+
+/// A box showing the current choice, which opens a list. Answers the option picked, if any.
+pub fn Ui.combo(mut u: Ui, who: u64, b: Box, current: str, options: [str]) -> Option<u64> needs { loudmouth.win.Win } {
+    let answer: Option<u64> = .None
+    if u.picked_by == who {
+        answer = .Some(u.picked)
+        u.picked_by = 0
+    }
+    let hit = u.hit(who, b)
+    if hit.hovered { u.cursor = HAND }
+    let open = false
+    if u.list is .Some(l) { open = l.id == who }
+    u.canvas.bordered(b, 10.0, if hit.hovered || open { TILE_HOVER } else { TILE }, if open { ACCENT } else if hit.hovered { DIM } else { BORDER }, 1.0)
+    u.text_cut(b.x + 12.0, b.cy(), b.w - 40.0, BODY, current, TEXT)
+    // a small arrow
+    for i in 0..5u64 {
+        let k = i.to_f32()
+        u.canvas.rect(box(b.right() - 21.0 + k, b.cy() - 2.0 + k, 9.0 - 2.0 * k, 1.0), MUTED)
+    }
+    if hit.clicked && options.len() > 0 {
+        u.list = .Some(Open { id: who, under: b, options: options.to_vec(), chosen: current.clone() })
+        u.list_scroll = 0.0
+        u.top = LIST
+    }
+    answer
+}
+
+fn Ui.draw_list(mut u: Ui) needs { loudmouth.win.Win } {
+    let .Some(l) = u.list.clone() else { return }
+    let fresh = u.layer != LIST && u.released && u.active == l.id
+    u.layer = LIST
+    let row: f32 = 30.0
+    let full = l.options.len().to_f32() * row + 12.0
+    let h = std.f32.min(full, 330.0)
+    let y = if l.under.bottom() + 4.0 + h > u.h - 4.0 && l.under.y - 4.0 - h > 4.0 { l.under.y - 4.0 - h } else { l.under.bottom() + 4.0 }
+    let b = box(l.under.x, y, l.under.w, h)
+    u.canvas.shadow(b, 10.0)
+    u.canvas.bordered(b, 10.0, SURFACE, BORDER, 1.0)
+    if u.over(b) { u.list_scroll = std.f32.clamp(u.list_scroll - u.wheel * 60.0, 0.0, full - h) }
+    let old = u.canvas.clip_to(b.shrink(2.0))
+    let done = false
+    for i in 0..l.options.len() {
+        let r = box(b.x + 6.0, b.y + 6.0 + i.to_f32() * row - u.list_scroll, b.w - 12.0, row)
+        let hit = u.hit(l.id.wrapping_add(i + 7), r)
+        let here = l.options[i] == l.chosen
+        if hit.hovered { u.cursor = HAND }
+        if hit.hovered || here { u.canvas.round(r, 7.0, if hit.hovered { TILE_HOVER } else { blend(SURFACE, ACCENT, 0.25) }, 1.0) }
+        u.text_cut(r.x + 10.0, r.cy(), r.w - 20.0, BODY, l.options[i], TEXT)
+        if hit.clicked {
+            u.picked_by = l.id
+            u.picked = i
+            done = true
+        }
+    }
+    u.canvas.clip = old
+    if u.take_key(27) || (u.pressed && !b.has(u.mx, u.my) && !fresh) { done = true }
+    if done {
+        u.list = .None
+        u.top = BASE
+        u.lively = true
+    }
+}
+
+// ------------------------------------------------------------------ scrolling
+
+/// Starts a scrolling area: answers how far down it is scrolled, and the old drawing limits.
+pub fn Ui.scroll_begin(mut u: Ui, who: u64, b: Box) -> (f32, Clip) {
+    let at: f32 = 0.0
+    let found = false
+    for s in mut u.scrolling {
+        if s.id == who {
+            found = true
+            at = s.at
+        }
+    }
+    if !found { u.scrolling.push(Scrolling { id: who }) }
+    (at, u.canvas.clip_to(b))
+}
+
+/// Ends it, once it is known how tall the contents are.
+pub fn Ui.scroll_end(mut u: Ui, who: u64, b: Box, content: f32, old: Clip) {
+    let max = std.f32.max(content - b.h, 0.0)
+    let over = u.over(b)
+    u.canvas.clip = old
+    let at: f32 = 0.0
+    for s in u.scrolling { if s.id == who { at = s.at } }
+    let before = at
+    if over && u.wheel != 0.0 && !u.ctrl {
+        at -= u.wheel * 90.0
+        u.wheel = 0.0
+    }
+    if max > 0.0 {
+        let track = box(b.right() + 4.0, b.y, 8.0, b.h)
+        let size = std.f32.max(b.h * b.h / content, 30.0)
+        let hit = u.hit(who, track)
+        if hit.held { at = (u.my - b.y - size * 0.5) / std.f32.max(b.h - size, 1.0) * max }
+        at = std.f32.clamp(at, 0.0, max)
+        let thick: f32 = if hit.hovered || hit.held { 6.0 } else { 4.0 }
+        u.canvas.round(box(track.cx() - thick * 0.5, b.y + (b.h - size) * at / max, thick, size), 3.0, if hit.hovered || hit.held { DIM } else { BORDER }, 1.0)
+    }
+    at = std.f32.clamp(at, 0.0, max)
+    if at != before { u.lively = true }
+    for s in mut u.scrolling { if s.id == who { s.at = at } }
+}
+
+pub fn Ui.scroll_home(mut u: Ui, who: u64) { for s in mut u.scrolling { if s.id == who { s.at = 0.0 } } }
+
+// ------------------------------------------------------------------ typing
+
+pub fn Ui.focus(mut u: Ui, who: u64, text: str, all: bool) {
+    let n = count(text)
+    u.typing = Typing { id: who, caret: n, anchor: if all { 0 } else { n }, since: u.now }
+}
+pub fn Ui.blur(mut u: Ui) { u.typing = Typing {} }
+pub fn Ui.is_typing(u: Ui, who: u64) -> bool { u.typing.id == who }
+
+fn count(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+/// The first `n` characters.
+fn first(s: str, n: u64) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    for c in s.chars() {
+        if i >= n { break }
+        loudmouth.app.push_char(mut out, c)
+        i += 1
+    }
+    loudmouth.app.text_of(out)
+}
+fn after(s: str, n: u64) -> str { s[first(s, n).len()..] }
+
+/// A one-line text box. Changes `text` as it is typed in. Draws only the text (the caller draws
+/// the box around it). Answers whether Enter was pressed.
+pub fn Ui.edit(mut u: Ui, who: u64, b: Box, mut text: str, f: Font, middle: bool, empty: str, rgb: u32) -> bool needs { loudmouth.win.Win } {
+    let hit = u.hit(who, b)
+    if hit.hovered { u.cursor = IBEAM }
+    let mine = u.typing.id == who
+    if mine && u.pressed && !hit.hovered {
+        u.blur()
+        mine = false
+    }
+    let entered = false
+    if mine {
+        let n = count(text)
+        let caret = std.num.min(u.typing.caret, n)
+        let anchor = std.num.min(u.typing.anchor, n)
+        let insert: str = ""
+        let cut = false
+        let moved = false
+        let back = u.take_key(8)
+        let del = u.take_key(46)
+        if (back || del) && caret == anchor {
+            if back && caret > 0 { anchor = caret - 1 }
+            if del && caret < n { anchor = caret + 1 }
+        }
+        if back || del { cut = true }
+        if u.ctrl && u.take_key(65) {
+            anchor = 0
+            caret = n
+        }
+        if u.paste.len() > 0 {
+            for c in u.paste.chars() { if c >= 32 { insert.push_scalar(c) } }
+            u.paste = ""
+        }
+        for c in u.typed { if c >= 32 && c != 127 && !(u.ctrl) { insert.push_scalar(c) } }
+        u.typed.clear()
+        if insert.len() > 0 { cut = true }
+        if cut && caret != anchor {
+            let lo = std.num.min(caret, anchor)
+            let hi = std.num.max(caret, anchor)
+            text = "${first(text, lo)}${after(text, hi)}"
+            caret = lo
+            anchor = lo
+        }
+        if insert.len() > 0 {
+            text = "${first(text, caret)}$insert${after(text, caret)}"
+            caret += count(insert)
+            anchor = caret
+        }
+        n = count(text)
+        let to = caret
+        if u.take_key(37) { to = if caret > 0 { caret - 1 } else { 0 } }
+        if u.take_key(39) { to = std.num.min(caret + 1, n) }
+        if u.take_key(36) { to = 0 }
+        if u.take_key(35) { to = n }
+        if to != caret {
+            caret = to
+            if !u.shift { anchor = to }
+            moved = true
+        }
+        if u.take_key(13) { entered = true }
+        if cut || moved || insert.len() > 0 { u.typing.since = u.now }
+        u.typing.caret = caret
+        u.typing.anchor = anchor
+        u.lively = true
+    }
+    let tw = if text.len() > 0 { u.width(f, text) } else { 0.0 }
+    // keep the caret in view when the text is longer than the box
+    let cx = if mine { u.width(f, first(text, u.typing.caret)) } else { 0.0 }
+    let x = if middle && tw < b.w { b.cx() - tw * 0.5 } else if cx > b.w - 4.0 { b.x - (cx - b.w + 4.0) } else { b.x }
+    if hit.hovered && u.pressed || (hit.held && mine) {
+        // put the caret where the mouse is
+        let n = count(text)
+        let best = n
+        for i in 0..n {
+            let here = u.width(f, first(text, i))
+            let next = u.width(f, first(text, i + 1))
+            if u.mx - x < (here + next) * 0.5 {
+                best = i
+                break
+            }
+        }
+        if !mine || u.pressed { u.typing = Typing { id: who, caret: best, anchor: best, since: u.now } } else { u.typing.caret = best }
+        mine = true
+        u.lively = true
+    }
+    let old = u.canvas.clip_to(b)
+    if mine && u.typing.caret != u.typing.anchor {
+        let a = u.width(f, first(text, std.num.min(u.typing.caret, u.typing.anchor)))
+        let z = u.width(f, first(text, std.num.max(u.typing.caret, u.typing.anchor)))
+        u.canvas.rect(box(x + a, b.cy() - 10.0, z - a, 20.0), blend(TILE, ACCENT, 0.55))
+    }
+    if text.len() == 0 && !mine { u.text_cut(b.x, b.cy(), b.w, f, empty, DIM) }
+    let _ = u.text(x, b.cy(), f, text, rgb)
+    if mine && (u.now - u.typing.since) % 1000 < 530 { u.canvas.rect(box(x + (if text.len() > 0 { u.width(f, first(text, u.typing.caret)) } else { 0.0 }), b.cy() - 9.0, 1.5, 18.0), TEXT) }
+    u.canvas.clip = old
+    entered
+}
+
+// ------------------------------------------------------------------ the logo
+
+/// A violet-to-pink rounded square with white equalizer bars.
+pub fn Ui.logo(mut u: Ui, x: f32, y: f32, size: f32) {
+    let s = size * u.canvas.scale
+    let half = s * 0.5
+    let r = s * 0.26
+    let bars: [f32; 5] = [0.32, 0.58, 0.86, 0.52, 0.30]
+    let bw = s * 0.09
+    let gap = s * 0.055
+    let left = (s - (5.0 * bw + 4.0 * gap)) * 0.5
+    let ox = px(u.canvas, x)
+    let oy = px(u.canvas, y)
+    for iy in 0..s.to_i64() {
+        for ix in 0..s.to_i64() {
+            let fx = ix.to_f32() + 0.5
+            let fy = iy.to_f32() + 0.5
+            let qx = std.f32.abs(fx - half) - (half - r)
+            let qy = std.f32.abs(fy - half) - (half - r)
+            let d = (if qx > 0.0 && qy > 0.0 { std.f32.sqrt(qx * qx + qy * qy) } else { std.f32.max(qx, qy) }) - r
+            let cover = std.f32.clamp(0.5 - d, 0.0, 1.0)
+            if cover <= 0.0 { continue }
+            let rgb = blend(ACCENT, PINK, (fx * 0.6 + fy * 0.4) / s)
+            let white: f32 = 0.0
+            for i in 0..5u64 {
+                let cx = left + i.to_f32() * (bw + gap) + bw * 0.5
+                let hh = bars[i] * s * 0.28
+                let dy = std.f32.max(std.f32.abs(fy - half) - std.f32.max(hh - bw * 0.5, 0.0), 0.0)
+                let dx = fx - cx
+                white = std.f32.max(white, std.f32.clamp(0.5 - (std.f32.sqrt(dx * dx + dy * dy) - bw * 0.5), 0.0, 1.0))
+            }
+            let px = ox + ix
+            let py = oy + iy
+            if px >= u.canvas.clip.x0 && px < u.canvas.clip.x1 && py >= u.canvas.clip.y0 && py < u.canvas.clip.y1 {
+                u.canvas.dot(px, py, blend(rgb, WHITE, white), (cover * 256.0).to_u32())
+            }
+        }
+    }
+}

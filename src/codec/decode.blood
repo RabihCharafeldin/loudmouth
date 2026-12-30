@@ -1,0 +1,245 @@
+/// Reads any supported audio file into 48 kHz interleaved stereo.
+namespace loudmouth.codec
+
+/// File extensions the board accepts.
+pub const AUDIO_EXTS: [str; 6] = ["wav", "mp3", "ogg", "flac", "aif", "aiff"]
+
+const OUT_RATE: u64 = 48000
+
+fn tag(d: [u8], i: u64) -> u64 { be32(d, i) }
+const RIFF: u64 = 0x52494646
+const RF64: u64 = 0x52463634
+const WAVE: u64 = 0x57415645
+const FORM: u64 = 0x464F524D
+const FLAC: u64 = 0x664C6143
+
+/// The kind of samples a file holds.
+@derive(Copy, Eq)
+struct Layout { channels: u64 = 0, rate: u64 = 0, bits: u64 = 0, float: bool = false, big: bool = false, unsigned8: bool = false }
+
+/// One sample as -1..1.
+fn sample(d: [u8], i: u64, l: Layout) -> f32 {
+    let bytes = l.bits / 8
+    let raw: u64 = 0
+    for k in 0..bytes {
+        let b = byte_at(d, i + k).to_u64()
+        raw = raw | (b << ((if l.big { bytes - 1 - k } else { k }) * 8))
+    }
+    if l.float { return (if bytes == 8 { f64.from_bits(raw).to_f32() } else { f32.from_bits(raw.to_u32()) }) }
+    if l.unsigned8 { return (raw.to_f32() - 128.0) / 128.0 }
+    // move the sign bit to the top, then scale by where it is
+    let shift = 64 - l.bits
+    ((raw << shift).cast_signed().to_f64() / 9223372036854775808.0).to_f32()
+}
+
+fn pcm_from(d: [u8], start: u64, size: u64, l: Layout) -> Pcm fails { Bad } {
+    if l.channels == 0 || l.rate == 0 || (l.bits != 8 && l.bits != 16 && l.bits != 24 && l.bits != 32 && l.bits != 64) || (l.bits == 64 && !l.float) {
+        fail Bad { why: "this kind of audio isn't supported" }
+    }
+    let step = l.bits / 8
+    let frame = step * l.channels
+    let room = d.len().saturating_sub(start)
+    let frames = std.num.min(size, room) / frame
+    if frames == 0 { fail Bad { why: "the file contains no audio" } }
+    let out: Vec<f32> = Vec.with_capacity(frames * 2)
+    for i in 0..frames {
+        let at = start + i * frame
+        let a = sample(d, at, l)
+        out.push(a)
+        out.push(if l.channels > 1 { sample(d, at + step, l) } else { a })
+    }
+    Pcm { data: out, rate: l.rate }
+}
+
+/// Finds a RIFF or AIFF chunk: where its contents start and how long they are.
+fn chunk(d: [u8], name: u64, big: bool) -> Option<(u64, u64)> {
+    let i: u64 = 12
+    while i + 8 <= d.len() {
+        let size = if big { be32(d, i + 4) } else { le32(d, i + 4).to_u64() }
+        if tag(d, i) == name { return .Some((i + 8, size)) }
+        i += 8 + size + (size & 1)
+    }
+    .None
+}
+
+fn wav_layout(d: [u8]) -> (Layout, u64, u64) fails { Bad } {
+    let .Some(fmt) = chunk(d, 0x666D7420, false) else { fail Bad { why: "the WAV file is damaged" } }
+    let .Some(data) = chunk(d, 0x64617461, false) else { fail Bad { why: "the file contains no audio" } }
+    let f = fmt.0
+    let kind = le32(d, f) & 0xFFFF
+    if kind == 0xFFFE { kind = le32(d, f + 24) & 0xFFFF }
+    if kind != 1 && kind != 3 { fail Bad { why: "this kind of compressed WAV isn't supported" } }
+    let bits = (le32(d, f + 14) & 0xFFFF).to_u64()
+    let l = Layout { channels: (le32(d, f + 2) & 0xFFFF).to_u64(), rate: le32(d, f + 4).to_u64(), bits, float: kind == 3, unsigned8: bits == 8 }
+    (l, data.0, data.1)
+}
+
+fn aiff_layout(d: [u8]) -> (Layout, u64, u64) fails { Bad } {
+    let .Some(comm) = chunk(d, 0x434F4D4D, true) else { fail Bad { why: "the AIFF file is damaged" } }
+    let .Some(data) = chunk(d, 0x53534E44, true) else { fail Bad { why: "the file contains no audio" } }
+    let c = comm.0
+    // the rate is an 80-bit number
+    let exp = (((byte_at(d, c + 8) & 0x7F) << 8) | byte_at(d, c + 9)).to_i64() - 16383
+    let rate = (be32(d, c + 10).to_f64() * std.f64.pow(2.0, exp.to_f64() - 31.0)).to_u64()
+    let l = Layout { channels: be32(d, c) >> 16, rate, bits: (be32(d, c + 4) & 0xFFFFFFFF) & 0xFFFF, big: true }
+    l.bits = ((be32(d, c + 6) >> 16) + 7) / 8 * 8
+    if tag(d, 8) == 0x41494643 {
+        let kind = tag(d, c + 18)
+        if kind == 0x736F7774 { l.big = false } else if kind == 0x666C3332 || kind == 0x464C3332 { l.float = true }
+        else if kind != 0x4E4F4E45 && kind != 0x74776F73 { fail Bad { why: "this kind of compressed AIFF isn't supported" } }
+    }
+    (l, data.0 + 8 + be32(d, data.0), data.1.saturating_sub(8))
+}
+
+fn decode_flac(d: [u8]) -> Pcm fails { Bad } {
+    let from = after_id3(d)
+    let pcm: Vec<u8> = []
+    let format = try { flac.decode_into(d[from..], 4_000_000_000, mut pcm)? } catch { _ => fail Bad { why: "the FLAC file is damaged" } }
+    let bits = (format.bits_per_sample.to_u64() + 7) / 8 * 8
+    let out = pcm_from(pcm, 0, pcm.len(), Layout { channels: format.channels.to_u64(), rate: format.sample_rate.to_u64(), bits })?
+    // odd depths come in the next whole byte's worth of bits, at their own scale
+    let spare = bits - format.bits_per_sample.to_u64()
+    if spare > 0 { for x in mut out.data { x *= (1u64 << spare).to_f32() } }
+    out
+}
+
+/// Decodes a whole file at its own rate.
+pub fn decode_pcm(d: [u8]) -> Pcm fails { Bad } {
+    let first = tag(d, 0)
+    if (first == RIFF || first == RF64) && tag(d, 8) == WAVE {
+        let (l, at, size) = wav_layout(d)?
+        return pcm_from(d, at, if first == RF64 { d.len() } else { size }, l)?
+    }
+    if first == FORM {
+        let (l, at, size) = aiff_layout(d)?
+        return pcm_from(d, at, size, l)?
+    }
+    if is_ogg_page(d, 0) { return decode_vorbis(d)? }
+    if first == FLAC || tag(d, std.num.min(after_id3(d), d.len())) == FLAC { return decode_flac(d)? }
+    decode_mp3(d)?
+}
+
+/// The length in seconds, from the headers alone; `None` when they don't say.
+pub fn seconds_of(d: [u8]) -> Option<f64> {
+    let first = tag(d, 0)
+    if first == RIFF && tag(d, 8) == WAVE {
+        return try {
+            let (l, at, size) = wav_layout(d)?
+            let frame = l.channels * l.bits / 8
+            if frame == 0 || l.rate == 0 { .None } else { .Some((std.num.min(size, d.len() - at) / frame).to_f64() / l.rate.to_f64()) }
+        } catch { Bad { .. } => .None }
+    }
+    if is_ogg_page(d, 0) { return vorbis_seconds(d) }
+    if first == FLAC {
+        return try {
+            let i = flac.probe(d)?
+            if i.samples_per_channel == 0 { .None } else { .Some(i.samples_per_channel.to_f64() / i.format.sample_rate.to_f64()) }
+        } catch { _ => .None }
+    }
+    if first == FORM { return .None }
+    mp3_seconds(d)
+}
+
+/// Decodes a whole file to 48 kHz stereo.
+pub fn decode_file(d: [u8]) -> Vec<f32> fails { Bad } {
+    let pcm = decode_pcm(d)?
+    for x in mut pcm.data { if !std.f32.is_finite(x) { x = 0.0 } }
+    resample(pcm)
+}
+
+const SIDE: u64 = 32
+const PHASES: u64 = 1024
+
+/// The Kaiser window's Bessel function.
+fn bessel(x: f64) -> f64 {
+    let sum: f64 = 1.0
+    let term: f64 = 1.0
+    for k in 1..40u64 {
+        term *= (x / 2.0 / k.to_f64()) * (x / 2.0 / k.to_f64())
+        sum += term
+    }
+    sum
+}
+
+/// Brings stereo sound to 48 kHz through a windowed-sinc filter.
+pub fn resample(p: Pcm) -> Vec<f32> {
+    if p.rate == OUT_RATE { return p.data.clone() }
+    let frames = p.data.len() / 2
+    let step = p.rate.to_f64() / OUT_RATE.to_f64()
+    // going down in rate, everything above the new limit has to go first
+    let cut = std.f64.min(1.0, 1.0 / step) * 0.97
+    let taps = 2 * SIDE
+    let pi: f64 = 3.141592653589793
+    let table: Vec<f32> = Vec.with_capacity((PHASES + 1) * taps)
+    for ph in 0..=PHASES {
+        for k in 0..taps {
+            let x = (k.to_f64() - SIDE.to_f64() + 1.0) - ph.to_f64() / PHASES.to_f64()
+            let w = x / SIDE.to_f64()
+            let win = if std.f64.abs(w) >= 1.0 { 0.0 } else { bessel(9.0 * std.f64.sqrt(1.0 - w * w)) / bessel(9.0) }
+            let sinc = if std.f64.abs(x) < 0.000000001 { cut } else { std.f64.sin(pi * x * cut) / (pi * x) }
+            table.push((sinc * win).to_f32())
+        }
+    }
+    let count = (frames.to_f64() / step).ceil().to_u64()
+    let out: Vec<f32> = Vec.with_capacity(count * 2)
+    let src: [f32] = p.data
+    for i in 0..count {
+        let t = i.to_f64() * step
+        let whole = t.to_u64()
+        let ph = (t - whole.to_f64()) * PHASES.to_f64()
+        let row = ph.to_u64() * taps
+        let mix = (ph - ph.floor()).to_f32()
+        let l: f32 = 0.0
+        let r: f32 = 0.0
+        let from = whole.to_i64() - SIDE.to_i64() + 1
+        for k in 0..taps {
+            let at = from + k.to_i64()
+            if at < 0 || at >= frames.to_i64() { continue }
+            let g = table[row + k] + (table[row + taps + k] - table[row + k]) * mix
+            l += src[at.to_u64() * 2] * g
+            r += src[at.to_u64() * 2 + 1] * g
+        }
+        out.push(l)
+        out.push(r)
+    }
+    out
+}
+
+/// A clip as a 16-bit WAV file.
+pub fn write_wav(stereo: [f32]) -> Vec<u8> {
+    let data = to_16_bit(stereo)
+    let out: Vec<u8> = Vec.with_capacity(44 + data.len())
+    push_tag(mut out, RIFF)
+    push_le32(mut out, 36 + data.len())
+    push_tag(mut out, WAVE)
+    push_tag(mut out, 0x666D7420)
+    push_le32(mut out, 16)
+    push_le32(mut out, 1 | (2 << 16))
+    push_le32(mut out, OUT_RATE)
+    push_le32(mut out, OUT_RATE * 4)
+    push_le32(mut out, 4 | (16 << 16))
+    push_tag(mut out, 0x64617461)
+    push_le32(mut out, data.len())
+    out.push_bytes(data)
+    out
+}
+
+/// A clip as a FLAC file: about half the size of WAV, with nothing lost.
+pub fn write_flac(stereo: [f32]) -> Vec<u8> fails { Bad } {
+    let data = to_16_bit(stereo)
+    try { flac.encode(flac.Format { sample_rate: 48000, channels: 2, bits_per_sample: 16 }, data)? } catch { _ => fail Bad { why: "the clip couldn't be packed" } }
+}
+
+fn to_16_bit(stereo: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(stereo.len() * 2)
+    for x in stereo {
+        let v = std.f32.round(std.f32.clamp(x, -1.0, 1.0) * 32767.0).to_i64()
+        let u = (v & 0xFFFF).to_u64()
+        out.push((u & 255).to_u8())
+        out.push((u >> 8).to_u8())
+    }
+    out
+}
+
+fn push_tag(mut out: Vec<u8>, t: u64) { for k in 0..4u64 { out.push(((t >> (24 - 8 * k)) & 255).to_u8()) } }
+fn push_le32(mut out: Vec<u8>, v: u64) { for k in 0..4u64 { out.push(((v >> (8 * k)) & 255).to_u8()) } }

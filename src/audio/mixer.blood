@@ -1,0 +1,102 @@
+/// Mixes playing sounds. The audio thread owns the sounds themselves; everything else asks for
+/// them by key.
+namespace loudmouth.audio
+
+/// The editor's preview sound. It plays in the headphones only.
+pub const PREVIEW: u64 = 0
+/// The blip played in the headphones when a hotkey switches the voice changer.
+pub const BLIP: u64 = 1
+/// More sounds than this at once and the oldest stops.
+const MAX_VOICES: u64 = 64
+
+/// A decoded sound: interleaved 16-bit stereo at 48 kHz, and how much to turn it up.
+pub struct Clip { key: u64, data: Vec<i16>, level: f32 }
+
+/// Where a playing sound has got to, in frames.
+@derive(Copy, Eq)
+pub struct Playing { key: u64, pos: u64, len: u64 }
+
+@derive(Copy)
+struct Sounding { key: u64, gain: f32, pos: u64 = 0 }
+
+/// Every sound the board knows.
+pub struct Bank { clips: Vec<Clip> = [] }
+
+fn Bank.at(b: Bank, key: u64) -> Option<u64> {
+    for i in 0..b.clips.len() { if b.clips[i].key == key { return .Some(i) } }
+    .None
+}
+
+pub fn Bank.put(mut b: Bank, key: u64, move data: Vec<i16>, level: f32) {
+    b.drop(key)
+    b.clips.push(Clip { key, data, level })
+}
+
+pub fn Bank.drop(mut b: Bank, key: u64) {
+    if b.at(key) is .Some(i) {
+        let last = b.clips.len() - 1
+        if i != last { b.clips.swap(i, last) }
+        b.clips.truncate(last)
+    }
+}
+
+pub fn Bank.frames(b: Bank, key: u64) -> u64 {
+    match b.at(key) {
+        .Some(i) => b.clips[i].data.len() / 2
+        .None => 0
+    }
+}
+
+/// The sounds playing on one output.
+pub struct Mixer { voices: Vec<Sounding> = [] }
+
+/// Starts a sound; one that is already playing starts again from the beginning.
+pub fn Mixer.play(mut m: Mixer, key: u64, gain: f32) {
+    m.stop(key)
+    if m.voices.len() >= MAX_VOICES { m.keep_from(1) }
+    m.voices.push(Sounding { key, gain })
+}
+
+fn Mixer.keep_from(mut m: Mixer, first: u64) {
+    let rest = m.voices.slice(first, m.voices.len())
+    m.voices = rest
+}
+
+pub fn Mixer.stop(mut m: Mixer, key: u64) { m.voices.retain { v => v.key != key } }
+pub fn Mixer.stop_all(mut m: Mixer) { m.voices.clear() }
+
+/// Changes how loud a sound that is playing is.
+pub fn Mixer.set_gain(mut m: Mixer, key: u64, gain: f32) {
+    for v in mut m.voices { if v.key == key { v.gain = gain } }
+}
+
+/// Adds every playing sound into `out` (interleaved stereo) and moves them forward. Sounds are
+/// scaled by their own gain times `scale`, or `preview_scale` for the preview and the blip.
+pub fn Mixer.mix(mut m: Mixer, bank: Bank, mut out: Vec<f32>, scale: f32, preview_scale: f32) {
+    let samples = out.len()
+    let ended = false
+    for v in mut m.voices {
+        let .Some(at) = bank.at(v.key) else {
+            v.pos = std.u32.MAX.to_u64()
+            ended = true
+            continue
+        }
+        let data: [i16] = bank.clips[at].data
+        let from = std.num.min(v.pos * 2, data.len())
+        let n = std.num.min(samples, data.len() - from)
+        let g = v.gain * (if v.key <= BLIP { preview_scale } else { scale }) * bank.clips[at].level / 32767.0
+        if g != 0.0 { for i in 0..n { out[i] += data[from + i].to_f32() * g } }
+        v.pos += samples / 2
+        if from + n >= data.len() {
+            v.pos = std.u32.MAX.to_u64()
+            ended = true
+        }
+    }
+    if ended { m.voices.retain { v => v.pos < std.u32.MAX.to_u64() } }
+}
+
+/// What is playing, for the screen.
+pub fn Mixer.status(m: Mixer, bank: Bank, mut into: Vec<Playing>) {
+    into.clear()
+    for v in m.voices { into.push(Playing { key: v.key, pos: v.pos, len: bank.frames(v.key) }) }
+}

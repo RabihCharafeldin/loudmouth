@@ -1,0 +1,103 @@
+namespace loudmouth.audio
+
+fn sine(hz: f32, seconds: f32, size: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..(seconds * SRF).to_u64() {
+        let s = size * std.f32.sin(6.2831855 * std.f32.fract(hz * i.to_f32() / SRF))
+        out.push(s)
+        out.push(s)
+    }
+    out
+}
+
+fn peak(xs: [f32]) -> f32 {
+    let p: f32 = 0.0
+    for x in xs { p = std.f32.max(p, std.f32.abs(x)) }
+    p
+}
+
+test "loudness matches the standard's reference tone" {
+    // BS.1770: a 997 Hz full-scale sine in one channel is -3.01 LUFS; in both, 0.0
+    let tone = sine(997.0, 2.0, 1.0)
+    let loud = loudness_db(tone) ?? 99.0
+    assert std.f64.abs(loud) < 0.1
+    let silence: Vec<f32> = Vec.filled(9600, 0.0)
+    assert loudness_db(silence).is_none()
+}
+
+test "quiet and loud sounds end up equally loud" {
+    let quiet = sine(500.0, 1.0, 0.1)
+    let loud = sine(500.0, 1.0, 0.9)
+    let gq = level_for(quiet)
+    let gl = level_for(loud)
+    for x in mut quiet { x *= gq }
+    for x in mut loud { x *= gl }
+    let a = loudness_db(quiet) ?? 0.0
+    let b = loudness_db(loud) ?? 0.0
+    assert std.f64.abs(a - b) < 0.1 && std.f64.abs(a + 10.0) < 0.1
+}
+
+test "the limiter keeps peaks under the ceiling and lets quiet sound through untouched" {
+    let l = Limiter.new(-1.0, 0.2)
+    let quiet = sine(300.0, 0.1, 0.5)
+    let same = quiet.clone()
+    l.process(mut quiet)
+    assert quiet == same
+    for _ in 0..20u64 {
+        let loud = sine(300.0, 0.02, 3.0)
+        l.process(mut loud)
+        assert peak(loud) <= 0.8913
+        assert peak(loud) > 0.6
+    }
+}
+
+test "sounds mix, end, and restart" {
+    let bank = Bank {}
+    bank.put(7, Vec.filled(2000, 16384), 0.5)
+    let m = Mixer {}
+    m.play(7, 2.0)
+    m.play(7, 1.0)
+    let out: Vec<f32> = Vec.filled(960, 0.0)
+    m.mix(bank, mut out, 0.5, 0.0)
+    assert std.f32.abs(out[0] - 0.125) < 0.0001 && std.f32.abs(out[959] - 0.125) < 0.0001
+    let status: Vec<Playing> = []
+    m.status(bank, mut status)
+    assert status == [Playing { key: 7, pos: 480, len: 1000 }]
+    m.mix(bank, mut out, 0.5, 0.0)
+    m.mix(bank, mut out, 0.5, 0.0)
+    m.status(bank, mut status)
+    assert status.len() == 0
+    bank.drop(7)
+    assert bank.frames(7) == 0
+}
+
+test "the mic comes through whole, and again after the mic pauses" {
+    let feed = MicFeed.new(48000)
+    let game = MicTap.new()
+    let ears = MicTap.new()
+    let out: Vec<f32> = Vec.filled(960, 0.0)
+    let heard: f32 = 0.0
+    for round in 0..200u64 {
+        // the mic stops for 50 ms in the middle
+        if round < 100 || round >= 105 {
+            for i in 0..480u64 { feed.push(0.5 * std.f32.sin(0.0628 * (round * 480 + i).to_f32()), mut game.queue, mut ears.queue) }
+        }
+        for x in mut out { x = 0.0 }
+        game.read_into(mut out, 1.0)
+        let jump: f32 = 0.0
+        for i in 1..480u64 { jump = std.f32.max(jump, std.f32.abs(out[2 * i] - out[2 * i - 2])) }
+        assert jump < 0.05
+        if round == 60 || round == 190 { heard += peak(out) }
+    }
+    assert heard > 0.9
+    assert game.dropouts == 1
+    assert std.f32.abs(feed.peak - 0.5) < 0.01
+}
+
+test "a 44.1 kHz mic is brought to 48 kHz" {
+    let feed = MicFeed.new(44100)
+    let game = Queue.new()
+    let ears = Queue.new()
+    for i in 0..44100u64 { feed.push(0.0, mut game, mut ears) }
+    assert game.len >= 47998
+}

@@ -1,0 +1,91 @@
+/// The fast inverse MDCT that Vorbis and Opus rebuild sound with.
+namespace loudmouth.codec
+
+/// Inverse MDCT from `m` lines to `2m` samples, `m` a power of two:
+/// `y[i] = sum X[k] cos(pi / m (i + 1/2 + m/2) (k + 1/2))`.
+pub struct Imdct {
+    m: u64
+    twist_re: Vec<f32>, twist_im: Vec<f32>
+    root_re: Vec<f32>, root_im: Vec<f32>
+    re: Vec<f32>, im: Vec<f32>
+    line: Vec<f32>
+}
+
+pub fn Imdct.new(m: u64) -> Imdct {
+    let half = m / 2
+    let t = Imdct { m, twist_re: [], twist_im: [], root_re: [], root_im: [], re: Vec.filled(half, 0.0), im: Vec.filled(half, 0.0), line: Vec.filled(m, 0.0) }
+    let pi: f64 = 3.141592653589793
+    for n in 0..half {
+        let a = -pi * (8 * n + 1).to_f64() / (8 * m).to_f64()
+        t.twist_re.push(std.f64.cos(a).to_f32())
+        t.twist_im.push(std.f64.sin(a).to_f32())
+        let b = -2.0 * pi * n.to_f64() / half.to_f64()
+        t.root_re.push(std.f64.cos(b).to_f32())
+        t.root_im.push(std.f64.sin(b).to_f32())
+    }
+    t
+}
+
+/// A radix-2 Fourier transform in place, input and output both in natural order.
+fn Imdct.fourier(mut t: Imdct) {
+    let n = t.m / 2
+    let j: u64 = 0
+    for i in 1..n {
+        let bit = n >> 1
+        while (j & bit) != 0 {
+            j = j ^ bit
+            bit = bit >> 1
+        }
+        j = j | bit
+        if i < j {
+            let a = t.re[i]
+            t.re[i] = t.re[j]
+            t.re[j] = a
+            let b = t.im[i]
+            t.im[i] = t.im[j]
+            t.im[j] = b
+        }
+    }
+    let len: u64 = 2
+    while len <= n {
+        let half = len / 2
+        let step = n / len
+        let at: u64 = 0
+        while at < n {
+            for k in 0..half {
+                let wr = t.root_re[k * step]
+                let wi = t.root_im[k * step]
+                let xr = t.re[at + k + half] * wr - t.im[at + k + half] * wi
+                let xi = t.re[at + k + half] * wi + t.im[at + k + half] * wr
+                let yr = t.re[at + k]
+                let yi = t.im[at + k]
+                t.re[at + k] = yr + xr
+                t.im[at + k] = yi + xi
+                t.re[at + k + half] = yr - xr
+                t.im[at + k + half] = yi - xi
+            }
+            at += len
+        }
+        len *= 2
+    }
+}
+
+/// Reads `m` lines of `x` and writes `2m` samples to `out`.
+pub fn Imdct.run(mut t: Imdct, x: [f32], mut out: Vec<f32>) {
+    let m = t.m
+    let half = m / 2
+    for n in 0..half {
+        let a = x[2 * n]
+        let b = x[m - 1 - 2 * n]
+        t.re[n] = a * t.twist_re[n] - b * t.twist_im[n]
+        t.im[n] = a * t.twist_im[n] + b * t.twist_re[n]
+    }
+    t.fourier()
+    for k in 0..half {
+        t.line[2 * k] = t.re[k] * t.twist_re[k] - t.im[k] * t.twist_im[k]
+        t.line[m - 1 - 2 * k] = -(t.re[k] * t.twist_im[k] + t.im[k] * t.twist_re[k])
+    }
+    for i in 0..half { out[i] = t.line[i + half] }
+    for i in half..(m + half) { out[i] = -t.line[m + half - 1 - i] }
+    for i in (m + half)..(2 * m) { out[i] = -t.line[i - m - half] }
+}

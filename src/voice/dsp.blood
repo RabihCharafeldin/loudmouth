@@ -1,0 +1,436 @@
+/// Small building blocks for the voice changer. Each one works a sample at a time and only
+/// allocates when it is created, so they are safe to run on the audio thread.
+namespace loudmouth.voice
+
+pub const PI: f32 = 3.1415927
+pub const TAU: f32 = 6.2831855
+
+/// 2 to the power of `x`, `x` in octaves.
+pub fn octaves(x: f32) -> f32 { std.f32.exp2(x) }
+/// The speed change that moves a pitch by this many semitones.
+pub fn semitone_ratio(semitones: f32) -> f32 { std.f32.exp2(semitones / 12.0) }
+pub fn db_gain(db: f32) -> f32 { std.f32.exp2(db * 0.16609640) }
+pub fn mid(a: f32, b: f32) -> f32 { 0.5 * (a + b) }
+fn sq(x: f32) -> f32 { x * x }
+
+/// White noise from a tiny xorshift generator.
+pub struct Noise { x: u32 }
+
+pub fn Noise.new(seed: u32) -> Noise { Noise { x: std.num.max(seed, 1) } }
+
+/// Uniform in -1..1.
+pub fn Noise.sample(mut n: Noise) -> f32 {
+    let x = n.x
+    x ^= x << 13
+    x ^= x >> 17
+    x ^= x << 5
+    n.x = x
+    x.to_f32() / 4294967296.0 * 2.0 - 1.0
+}
+
+/// Uniform in 0..1.
+pub fn Noise.unit(mut n: Noise) -> f32 { 0.5 + 0.5 * n.sample() }
+
+/// A sine oscillator's phase, 0..1.
+@derive(Copy)
+pub struct Phase { at: f32 = 0.0 }
+
+/// The current sine value, then advances by `hz`.
+pub fn Phase.sine(mut p: Phase, hz: f32, sr: f32) -> f32 {
+    let s = std.f32.sin(TAU * p.at)
+    p.at = std.f32.fract(p.at + hz / sr)
+    s
+}
+
+/// A second-order filter (the RBJ "audio EQ cookbook" designs). As built it passes everything.
+@derive(Copy)
+pub struct Biquad {
+    b0: f32 = 1.0, b1: f32 = 0.0, b2: f32 = 0.0, a1: f32 = 0.0, a2: f32 = 0.0
+    z1: f32 = 0.0, z2: f32 = 0.0
+}
+
+fn biquad(b0: f32, b1: f32, b2: f32, a0: f32, a1: f32, a2: f32) -> Biquad {
+    Biquad { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0 }
+}
+
+fn omega(sr: f32, hz: f32) -> (f32, f32) {
+    let w = TAU * std.f32.clamp(hz, 10.0, sr * 0.45) / sr
+    (std.f32.cos(w), std.f32.sin(w))
+}
+
+pub fn Biquad.lowpass(sr: f32, hz: f32, q: f32) -> Biquad {
+    let (c, s) = omega(sr, hz)
+    let alpha = s / (2.0 * q)
+    biquad((1.0 - c) / 2.0, 1.0 - c, (1.0 - c) / 2.0, 1.0 + alpha, -2.0 * c, 1.0 - alpha)
+}
+
+pub fn Biquad.highpass(sr: f32, hz: f32, q: f32) -> Biquad {
+    let (c, s) = omega(sr, hz)
+    let alpha = s / (2.0 * q)
+    biquad((1.0 + c) / 2.0, -(1.0 + c), (1.0 + c) / 2.0, 1.0 + alpha, -2.0 * c, 1.0 - alpha)
+}
+
+/// Passes a band around `hz` (at full level in the middle) and rejects the rest.
+pub fn Biquad.bandpass(sr: f32, hz: f32, q: f32) -> Biquad {
+    let (c, s) = omega(sr, hz)
+    let alpha = s / (2.0 * q)
+    biquad(alpha, 0.0, -alpha, 1.0 + alpha, -2.0 * c, 1.0 - alpha)
+}
+
+/// A bell boost or cut of `db` around `hz`.
+pub fn Biquad.peaking(sr: f32, hz: f32, q: f32, db: f32) -> Biquad {
+    let (c, s) = omega(sr, hz)
+    let a = db_gain(db / 2.0)
+    let alpha = s / (2.0 * q)
+    biquad(1.0 + alpha * a, -2.0 * c, 1.0 - alpha * a, 1.0 + alpha / a, -2.0 * c, 1.0 - alpha / a)
+}
+
+/// Boosts or cuts everything below `hz`.
+pub fn Biquad.low_shelf(sr: f32, hz: f32, db: f32) -> Biquad {
+    let (c, s) = omega(sr, hz)
+    let a = db_gain(db / 2.0)
+    let k = 2.0 * std.f32.sqrt(a) * s / 1.4142135
+    biquad(
+        a * ((a + 1.0) - (a - 1.0) * c + k),
+        2.0 * a * ((a - 1.0) - (a + 1.0) * c),
+        a * ((a + 1.0) - (a - 1.0) * c - k),
+        (a + 1.0) + (a - 1.0) * c + k,
+        -2.0 * ((a - 1.0) + (a + 1.0) * c),
+        (a + 1.0) + (a - 1.0) * c - k,
+    )
+}
+
+/// Boosts or cuts everything above `hz`.
+pub fn Biquad.high_shelf(sr: f32, hz: f32, db: f32) -> Biquad {
+    let (c, s) = omega(sr, hz)
+    let a = db_gain(db / 2.0)
+    let k = 2.0 * std.f32.sqrt(a) * s / 1.4142135
+    biquad(
+        a * ((a + 1.0) + (a - 1.0) * c + k),
+        -2.0 * a * ((a - 1.0) + (a + 1.0) * c),
+        a * ((a + 1.0) + (a - 1.0) * c - k),
+        (a + 1.0) - (a - 1.0) * c + k,
+        2.0 * ((a - 1.0) - (a + 1.0) * c),
+        (a + 1.0) - (a - 1.0) * c - k,
+    )
+}
+
+/// Takes new coefficients and keeps the filter's memory, so a retune doesn't click.
+pub fn Biquad.retune(mut f: Biquad, new: Biquad) { f = Biquad { z1: f.z1, z2: f.z2, ..new } }
+
+/// Wipes the filter's memory.
+pub fn Biquad.clear(mut f: Biquad) {
+    f.z1 = 0.0
+    f.z2 = 0.0
+}
+
+pub fn Biquad.process(mut f: Biquad, x: f32) -> f32 {
+    let y = f.b0 * x + f.z1
+    f.z1 = f.b1 * x - f.a1 * y + f.z2
+    f.z2 = f.b2 * x - f.a2 * y
+    y
+}
+
+/// A smooth curve through four evenly spaced samples, read `t` (0..1) of the way from `y1` to `y2`.
+pub fn hermite(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
+    let c1 = 0.5 * (y2 - y0)
+    let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3
+    let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2)
+    ((c3 * t + c2) * t + c1) * t + y1
+}
+
+pub fn zero(mut xs: Vec<f32>) {
+    for x in mut xs { x = 0.0 }
+}
+
+/// A ring buffer of past samples.
+pub struct DelayLine { buf: Vec<f32>, mask: u64, pos: u64 = 0 }
+
+/// Remembers at least `max` samples.
+pub fn DelayLine.new(max: u64) -> DelayLine {
+    let n: u64 = 4
+    while n < max + 4 { n *= 2 }
+    DelayLine { buf: Vec.filled(n, 0.0), mask: n - 1 }
+}
+
+pub fn DelayLine.push(mut d: DelayLine, x: f32) {
+    d.pos = (d.pos + 1) & d.mask
+    d.buf[d.pos] = x
+}
+
+/// The sample pushed `ago` pushes ago (0 = the latest).
+pub fn DelayLine.tap(d: DelayLine, ago: u64) -> f32 {
+    d.buf[(d.pos + d.mask + 1 - std.num.min(ago, d.mask)) & d.mask]
+}
+
+/// Like `tap` between samples, with linear interpolation.
+pub fn DelayLine.read(d: DelayLine, ago: f32) -> f32 {
+    let at = std.f32.clamp(ago, 0.0, (d.mask - 1).to_f32())
+    let i = at.to_u64()
+    let f = at - i.to_f32()
+    let a = d.tap(i)
+    a + (d.tap(i + 1) - a) * f
+}
+
+/// Like `read`, with a smooth curve through four samples instead of a straight line between
+/// two: keeps the highs when audio is replayed at another speed.
+pub fn DelayLine.read_smooth(d: DelayLine, ago: f32) -> f32 {
+    let at = std.f32.clamp(ago, 1.0, (d.mask - 3).to_f32())
+    let i = at.to_u64()
+    // newer samples have smaller delays, so the curve runs from i+2 (oldest) to i-1
+    hermite(d.tap(i + 2), d.tap(i + 1), d.tap(i), d.tap(i - 1), 1.0 - (at - i.to_f32()))
+}
+
+pub fn DelayLine.clear(mut d: DelayLine) { zero(mut d.buf) }
+
+/// Changes pitch without changing speed: two read heads sweep through a short delay line at the
+/// new speed, and each fades out while it jumps back (a "rotating tape head" shifter). When a
+/// head jumps, it lands where the audio lines up best with the other head, so the crossfade
+/// doesn't warble. Low latency, which matters more than polish for a live voice.
+pub struct PitchShifter {
+    line: DelayLine
+    /// Each head's delay in samples, between `lo` and `lo + window`.
+    head_a: f32
+    head_b: f32
+    window: f32
+    lo: f32
+    search: u64
+    /// The heads need placing (after a reset), once the direction is known.
+    fresh: bool = true
+}
+
+/// Samples compared when lining a head up.
+const MATCH_LEN: u64 = 384
+
+pub fn PitchShifter.new(sr: f32) -> PitchShifter {
+    let window = std.f32.round(0.05 * sr)
+    let search = (0.005 * sr).to_u64()
+    let lo = search.to_f32() + 2.0
+    PitchShifter {
+        line: DelayLine.new((lo + window).to_u64() + search + MATCH_LEN + 8)
+        head_a: lo + 0.5 * window, head_b: lo + window, window, lo, search
+    }
+}
+
+/// Remembers audio without playing it, so the heads line up straight away when it starts.
+pub fn PitchShifter.feed(mut p: PitchShifter, x: f32) { p.line.push(x) }
+
+/// `ratio` 2.0 is an octave up, 0.5 an octave down.
+pub fn PitchShifter.process(mut p: PitchShifter, x: f32, ratio: f32) -> f32 {
+    p.line.push(x)
+    let step = 1.0 - ratio
+    let half = 0.5 * p.window
+    if p.fresh {
+        // one head in the middle, the other silent at the end it moves away from
+        p.fresh = false
+        p.head_a = p.lo + half
+        p.head_b = p.line_up(if step >= 0.0 { p.lo } else { p.lo + p.window }, p.head_a)
+    }
+    p.head_a = p.advance(p.head_a, p.head_b, step)
+    p.head_b = p.advance(p.head_b, p.head_a, step)
+    let ga = p.gain(p.head_a)
+    let gb = p.gain(p.head_b)
+    (ga * p.line.read(p.head_a) + gb * p.line.read(p.head_b)) / std.f32.max(ga + gb, 0.25)
+}
+
+fn PitchShifter.gain(p: PitchShifter, d: f32) -> f32 {
+    sq(std.f32.sin(PI * std.f32.clamp((d - p.lo) / p.window, 0.0, 1.0)))
+}
+
+/// Moves a head on. It jumps when it runs off the far end of the window (where it is silent),
+/// aiming for half a window from the other head, so the two never drift together.
+fn PitchShifter.advance(p: PitchShifter, head: f32, other: f32, step: f32) -> f32 {
+    let d = head + step
+    if step > 0.0 && d > p.lo + p.window {
+        p.line_up(other - 0.5 * p.window, other)
+    } else if step < 0.0 && d < p.lo {
+        p.line_up(other + 0.5 * p.window, other)
+    } else { d }
+}
+
+fn PitchShifter.likeness(p: PitchShifter, at: u64, other: u64) -> f32 {
+    let dot: f32 = 0.0
+    let energy: f32 = 0.000000001
+    let k: u64 = 0
+    while k < MATCH_LEN {
+        let a = p.line.tap(at + k)
+        dot += a * p.line.tap(other + k)
+        energy += a * a
+        k += 2
+    }
+    dot / std.f32.sqrt(energy)
+}
+
+/// The delay near `target` whose audio best matches the audio at `other`.
+fn PitchShifter.line_up(p: PitchShifter, target: f32, other: f32) -> f32 {
+    let o = std.f32.round(std.f32.max(other, 0.0)).to_u64()
+    let centre = std.f32.round(target).to_i64()
+    let reach = p.search.to_i64()
+    let best = std.num.max(centre, 2)
+    let score: f32 = -3.4e38
+    let c = centre - reach
+    while c <= centre + reach {
+        if c >= 2 {
+            let s = p.likeness(c.to_u64(), o)
+            if s > score {
+                best = c
+                score = s
+            }
+        }
+        c += 2
+    }
+    let around = best
+    for side in [around - 1, around + 1] {
+        if side >= 2 {
+            let s = p.likeness(side.to_u64(), o)
+            if s > score {
+                best = side
+                score = s
+            }
+        }
+    }
+    best.to_f32() + (target - std.f32.round(target))
+}
+
+/// Starts again from the current position. The audio it remembers stays: it is the mic's recent
+/// past (see `feed`), which is what lines the heads up.
+pub fn PitchShifter.clear(mut p: PitchShifter) { p.fresh = true }
+
+/// A delay whose length wobbles: vibrato on its own, chorus or flanger mixed with the dry voice.
+pub struct ModDelay { line: DelayLine, lfo: Phase = Phase {}, last: f32 = 0.0 }
+
+pub fn ModDelay.new(max: u64) -> ModDelay { ModDelay { line: DelayLine.new(max) } }
+
+/// Remembers audio without playing it, so the delay has something real when it starts.
+pub fn ModDelay.feed(mut m: ModDelay, x: f32) { m.line.push(x) }
+
+/// Returns only the delayed signal. Delays are in samples.
+pub fn ModDelay.process(mut m: ModDelay, x: f32, base: f32, depth: f32, hz: f32, feedback: f32, sr: f32) -> f32 {
+    m.line.push(x + feedback * m.last)
+    let d = base + depth * m.lfo.sine(hz, sr)
+    m.last = m.line.read(std.f32.max(d, 0.0))
+    m.last
+}
+
+/// The `depth` (in samples) that makes the pitch swing by `semitones` at `hz`.
+pub fn vibrato_depth(semitones: f32, hz: f32, sr: f32) -> f32 {
+    (semitone_ratio(semitones) - 1.0) / (TAU * hz / sr)
+}
+
+pub fn ModDelay.clear(mut m: ModDelay) {
+    m.line.clear()
+    m.last = 0.0
+}
+
+/// Repeats with darker and darker copies.
+pub struct Echo { line: DelayLine, tone: f32 = 0.0 }
+
+pub fn Echo.new(max: u64) -> Echo { Echo { line: DelayLine.new(max) } }
+
+/// Returns only the echoes.
+pub fn Echo.process(mut e: Echo, x: f32, delay: u64, feedback: f32) -> f32 {
+    let wet = e.line.tap(std.num.max(delay, 1) - 1)
+    e.tone += (wet - e.tone) * 0.35
+    e.line.push(x + e.tone * feedback)
+    wet
+}
+
+pub fn Echo.clear(mut e: Echo) {
+    e.line.clear()
+    e.tone = 0.0
+}
+
+struct Comb { buf: Vec<f32>, i: u64 = 0, store: f32 = 0.0 }
+
+fn Comb.process(mut c: Comb, x: f32, feedback: f32, damp: f32) -> f32 {
+    let y = c.buf[c.i]
+    c.store = y * (1.0 - damp) + c.store * damp
+    c.buf[c.i] = x + c.store * feedback
+    c.i += 1
+    if c.i >= c.buf.len() { c.i = 0 }
+    y
+}
+
+struct Allpass { buf: Vec<f32>, i: u64 = 0 }
+
+fn Allpass.process(mut a: Allpass, x: f32) -> f32 {
+    let b = a.buf[a.i]
+    a.buf[a.i] = x + b * 0.5
+    a.i += 1
+    if a.i >= a.buf.len() { a.i = 0 }
+    b - x
+}
+
+/// A room, hall or cave: the classic Freeverb design (eight combs into four all-passes).
+pub struct Reverb { pre: DelayLine, combs: Vec<Comb>, allpasses: Vec<Allpass> }
+
+pub fn Reverb.new(sr: f32) -> Reverb {
+    let scale = sr / 44100.0
+    let combs: Vec<Comb> = []
+    let comb_lens: [f32; 8] = [1116.0, 1188.0, 1277.0, 1356.0, 1422.0, 1491.0, 1557.0, 1617.0]
+    for n in comb_lens { combs.push(Comb { buf: Vec.filled((n * scale).to_u64(), 0.0) }) }
+    let allpasses: Vec<Allpass> = []
+    let pass_lens: [f32; 4] = [556.0, 441.0, 341.0, 225.0]
+    for n in pass_lens { allpasses.push(Allpass { buf: Vec.filled((n * scale).to_u64(), 0.0) }) }
+    Reverb { pre: DelayLine.new((0.1 * sr).to_u64()), combs, allpasses }
+}
+
+/// Returns only the reverb. `size` and `damp` are 0..1; `predelay` is in samples.
+pub fn Reverb.process(mut r: Reverb, x: f32, size: f32, damp: f32, predelay: u64) -> f32 {
+    r.pre.push(x)
+    let input = r.pre.tap(predelay) * 0.015
+    let feedback = 0.7 + 0.28 * std.f32.clamp(size, 0.0, 1.0)
+    let d = std.f32.clamp(damp, 0.0, 0.95)
+    let y: f32 = 0.0
+    for c in mut r.combs { y += c.process(input, feedback, d) }
+    for a in mut r.allpasses { y = a.process(y) }
+    y * 3.0
+}
+
+pub fn Reverb.clear(mut r: Reverb) {
+    r.pre.clear()
+    for c in mut r.combs {
+        zero(mut c.buf)
+        c.store = 0.0
+    }
+    for a in mut r.allpasses { zero(mut a.buf) }
+}
+
+/// Fewer bits and a lower sample rate: the sound of old consoles.
+pub struct Crusher { hold: f32 = 0.0, count: f32 = 0.0 }
+
+/// `bits` below 1 leaves the resolution alone; `every` 1 keeps the sample rate.
+pub fn Crusher.process(mut c: Crusher, x: f32, bits: f32, every: f32) -> f32 {
+    c.count += 1.0
+    if c.count >= every {
+        c.count -= every
+        if bits >= 1.0 {
+            let steps = octaves(bits - 1.0)
+            c.hold = std.f32.round(x * steps) / steps
+        } else { c.hold = x }
+    }
+    c.hold
+}
+
+/// Soft clipping that gets harsher with `amount` (0..1) without getting much louder.
+pub fn drive(x: f32, amount: f32) -> f32 {
+    if amount <= 0.0 { return x }
+    let g = db_gain(std.f32.min(amount, 1.0) * 30.0) // up to +30 dB into the clipper
+    std.f32.tanh(g * x) / std.f32.sqrt(g)
+}
+
+/// The per-sample share kept by something that fades over `ms` milliseconds.
+pub fn fade_coef(ms: f32, sr: f32) -> f32 { std.f32.exp(-1.0 / (ms * 0.001 * sr)) }
+
+/// Follows a signal's level: rises quickly, falls slowly.
+pub struct Envelope { level: f32 = 0.0, attack: f32, release: f32 }
+
+pub fn Envelope.new(sr: f32, attack_ms: f32, release_ms: f32) -> Envelope {
+    Envelope { attack: fade_coef(attack_ms, sr), release: fade_coef(release_ms, sr) }
+}
+
+pub fn Envelope.process(mut e: Envelope, x: f32) -> f32 {
+    let a = std.f32.abs(x)
+    e.level = a + (e.level - a) * (if a > e.level { e.attack } else { e.release })
+    e.level
+}

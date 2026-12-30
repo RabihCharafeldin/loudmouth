@@ -1,0 +1,307 @@
+/// Drawing into a picture in memory: rounded shapes with smooth edges, and text. Windows shapes
+/// and draws the letters (so Arabic joins up and every script finds a font); the results are
+/// kept, because the same words are drawn again and again.
+namespace loudmouth.ui
+
+/// Mixes `a` towards `b` (both 0xRRGGBB) by `t` out of 256.
+fn mix(a: u32, b: u32, t: u32) -> u32 {
+    let rb = ((a & 0xFF00FF) * (256 - t) + (b & 0xFF00FF) * t) >> 8
+    let g = ((a & 0x00FF00) * (256 - t) + (b & 0x00FF00) * t) >> 8
+    (rb & 0xFF00FF) | (g & 0x00FF00)
+}
+
+/// Mixes two colours: 0 is `a`, 1 is `b`.
+pub fn blend(a: u32, b: u32, t: f32) -> u32 { mix(a, b, std.f32.round(std.f32.clamp(t, 0.0, 1.0) * 256.0).to_u32()) }
+
+@derive(Copy, Eq)
+pub struct Box { x: f32 = 0.0, y: f32 = 0.0, w: f32 = 0.0, h: f32 = 0.0 }
+
+pub fn box(x: f32, y: f32, w: f32, h: f32) -> Box { Box { x, y, w, h } }
+pub fn Box.right(b: Box) -> f32 { b.x + b.w }
+pub fn Box.bottom(b: Box) -> f32 { b.y + b.h }
+pub fn Box.cx(b: Box) -> f32 { b.x + b.w * 0.5 }
+pub fn Box.cy(b: Box) -> f32 { b.y + b.h * 0.5 }
+pub fn Box.has(b: Box, x: f32, y: f32) -> bool { x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h }
+pub fn Box.shrink(b: Box, by: f32) -> Box { box(b.x + by, b.y + by, b.w - 2.0 * by, b.h - 2.0 * by) }
+
+@derive(Copy)
+struct Clip { x0: i64, y0: i64, x1: i64, y1: i64 }
+
+/// The picture, in screen pixels. Everything drawn is given in points; `scale` pixels make one.
+pub struct Canvas {
+    px: Vec<u32> = []
+    w: i64 = 0, h: i64 = 0
+    scale: f32 = 1.0
+    clip: Clip = Clip { x0: 0, y0: 0, x1: 0, y1: 0 }
+    /// See-through pictures carry an alpha in the top byte, with the colours multiplied by it.
+    glass: bool = false
+}
+
+pub fn Canvas.resize(mut c: Canvas, w: i64, h: i64, scale: f32) {
+    c.scale = scale
+    if w != c.w || h != c.h {
+        c.w = w
+        c.h = h
+        c.px = Vec.filled((w * h).to_u64(), 0)
+    }
+    c.clip = Clip { x0: 0, y0: 0, x1: w, y1: h }
+}
+
+fn px(c: Canvas, v: f32) -> i64 { std.f32.round(v * c.scale).to_i64() }
+
+/// Limits drawing to a box (within the limits there already are) and answers the old limits.
+pub fn Canvas.clip_to(mut c: Canvas, b: Box) -> Clip {
+    let old = c.clip
+    c.clip = Clip {
+        x0: std.num.max(old.x0, px(c, b.x)), y0: std.num.max(old.y0, px(c, b.y))
+        x1: std.num.min(old.x1, px(c, b.right())), y1: std.num.min(old.y1, px(c, b.bottom()))
+    }
+    old
+}
+
+pub fn Canvas.visible(c: Canvas, b: Box) -> bool {
+    px(c, b.right()) > c.clip.x0 && px(c, b.x) < c.clip.x1 && px(c, b.bottom()) > c.clip.y0 && px(c, b.y) < c.clip.y1
+}
+
+/// Paints one pixel, `t` out of 256 strong.
+fn Canvas.dot(mut c: Canvas, x: i64, y: i64, rgb: u32, t: u32) {
+    let i = (y * c.w + x).to_u64()
+    let old = c.px[i]
+    if !c.glass {
+        c.px[i] = mix(old, rgb, t)
+        return
+    }
+    let a = ((old >> 24) * (256 - t) + 255 * t) >> 8
+    c.px[i] = (a << 24) | mix(old & 0xFFFFFF, rgb, t)
+}
+
+/// A run of whole pixels in one row.
+fn Canvas.row(mut c: Canvas, x0: i64, x1: i64, y: i64, rgb: u32, t: u32) {
+    let a = std.num.max(x0, c.clip.x0)
+    let b = std.num.min(x1, c.clip.x1)
+    if a >= b || y < c.clip.y0 || y >= c.clip.y1 { return }
+    if t >= 256 {
+        let v = if c.glass { rgb | 0xFF000000 } else { rgb }
+        for i in (y * c.w + a).to_u64()..(y * c.w + b).to_u64() { c.px[i] = v }
+    } else { for x in a..b { c.dot(x, y, rgb, t) } }
+}
+
+/// A filled rectangle, edges on whole pixels.
+pub fn Canvas.rect(mut c: Canvas, b: Box, rgb: u32) {
+    let x0 = px(c, b.x)
+    let x1 = std.num.max(px(c, b.right()), x0 + 1)
+    let y0 = px(c, b.y)
+    for y in std.num.max(y0, c.clip.y0)..std.num.min(std.num.max(px(c, b.bottom()), y0 + 1), c.clip.y1) { c.row(x0, x1, y, rgb, 256) }
+}
+
+/// A filled rectangle with rounded, smooth corners, `alpha` (0..1) strong.
+pub fn Canvas.round(mut c: Canvas, b: Box, radius: f32, rgb: u32, alpha: f32) {
+    if b.w <= 0.0 || b.h <= 0.0 { return }
+    let s = c.scale
+    let x = b.x * s
+    let y = b.y * s
+    let w = b.w * s
+    let h = b.h * s
+    let r = std.f32.min(radius * s, std.f32.min(w, h) * 0.5)
+    let t = std.f32.round(std.f32.clamp(alpha, 0.0, 1.0) * 256.0)
+    let cx = x + w * 0.5
+    let cy = y + h * 0.5
+    let x0 = std.num.max(std.f32.floor(x).to_i64(), c.clip.x0)
+    let x1 = std.num.min(std.f32.ceil(x + w).to_i64(), c.clip.x1)
+    let y0 = std.num.max(std.f32.floor(y).to_i64(), c.clip.y0)
+    let y1 = std.num.min(std.f32.ceil(y + h).to_i64(), c.clip.y1)
+    if x0 >= x1 || y0 >= y1 { return }
+    // columns that are entirely inside, whatever the row
+    let solid0 = std.f32.ceil(x + r + 0.5).to_i64()
+    let solid1 = std.f32.floor(x + w - r - 0.5).to_i64()
+    for py in y0..y1 {
+        let qy = std.f32.abs(py.to_f32() + 0.5 - cy) - (h * 0.5 - r)
+        // how much of this row the shape covers, away from the corners
+        let deep = std.f32.clamp(0.5 - (qy - r), 0.0, 1.0)
+        if deep <= 0.0 { continue }
+        let mid0 = std.num.clamp(solid0, x0, x1)
+        let mid1 = std.num.clamp(solid1, mid0, x1)
+        c.row(mid0, mid1, py, rgb, (t * deep).to_u32())
+        for side in 0..2u64 {
+            let from = if side == 0 { x0 } else { mid1 }
+            let to = if side == 0 { mid0 } else { x1 }
+            for px in from..to {
+                let qx = std.f32.abs(px.to_f32() + 0.5 - cx) - (w * 0.5 - r)
+                let d = if qx > 0.0 && qy > 0.0 { std.f32.sqrt(qx * qx + qy * qy) - r } else { std.f32.max(qx, qy) - r }
+                let cover = std.f32.clamp(0.5 - d, 0.0, 1.0)
+                if cover > 0.0 { c.dot(px, py, rgb, (t * cover).to_u32()) }
+            }
+        }
+    }
+}
+
+/// A rounded rectangle with a border inside its edge.
+pub fn Canvas.bordered(mut c: Canvas, b: Box, radius: f32, fill: u32, line: u32, width: f32) {
+    if fill == line {
+        c.round(b, radius, fill, 1.0)
+        return
+    }
+    c.round(b, radius, line, 1.0)
+    c.round(b.shrink(width), std.f32.max(radius - width, 0.0), fill, 1.0)
+}
+
+pub fn Canvas.circle(mut c: Canvas, x: f32, y: f32, r: f32, rgb: u32, alpha: f32) { c.round(box(x - r, y - r, 2.0 * r, 2.0 * r), r, rgb, alpha) }
+
+/// Darkens everything drawn so far, behind a dialog.
+pub fn Canvas.dim(mut c: Canvas, alpha: f32) {
+    let t = std.f32.round(alpha * 256.0).to_u32()
+    for x in mut c.px { x = mix(x, 0, t) }
+}
+
+/// A soft shadow under a floating panel.
+pub fn Canvas.shadow(mut c: Canvas, b: Box, radius: f32) {
+    for i in 0..8u64 {
+        let grow = 16.0 - 2.0 * i.to_f32()
+        c.round(box(b.x - grow, b.y - grow + 8.0, b.w + 2.0 * grow, b.h + 2.0 * grow), radius + grow, 0, 0.055)
+    }
+}
+
+/// How text looks.
+@derive(Copy, Eq)
+pub struct Font { size: f32, bold: bool = false, icon: bool = false }
+
+pub const TITLE: Font = Font { size: 22.5, bold: true }
+pub const H2: Font = Font { size: 17.0, bold: true }
+pub const BIG: Font = Font { size: 27.0, bold: true }
+pub const BODY: Font = Font { size: 13.5 }
+pub const BODY_BOLD: Font = Font { size: 13.5, bold: true }
+pub const TILE_FONT: Font = Font { size: 14.5, bold: true }
+pub const SMALL: Font = Font { size: 12.0 }
+pub const SMALL_BOLD: Font = Font { size: 12.0, bold: true }
+pub const ICON: Font = Font { size: 17.0, icon: true }
+pub const ICON_SMALL: Font = Font { size: 14.0, icon: true }
+pub const ICON_BIG: Font = Font { size: 34.0, icon: true }
+
+/// A piece of text, drawn once and kept: how covered each pixel is.
+struct Run { w: i64, h: i64, mask: Vec<u8>, used: u64, key: str }
+struct Made { font: Font, scale: f32, handle: u64 }
+
+/// Draws text through Windows.
+pub struct Letters {
+    dc: u64 = 0
+    /// Where Windows draws, one word at a time: a picture of `w` by `h`.
+    bitmap: u64 = 0, bits: u64 = 0, w: i64 = 0, h: i64 = 0
+    fonts: Vec<Made> = []
+    runs: Vec<Run> = []
+    find: std.Map<str, u64>
+    frame: u64 = 0
+    raw: Vec<u32> = []
+    icons: u64 = 0
+}
+
+pub fn Letters.new() -> Letters needs { loudmouth.win.Win } {
+    let n: u32 = 0
+    let icons = loudmouth.win.Win.font_from_memory(ICON_FONT, ICON_FONT.len().to_u32(), 0, mut n)
+    Letters { dc: loudmouth.win.Win.compatible_dc(0), find: std.Map.new(), icons }
+}
+
+fn Letters.room(mut l: Letters, w: i64, h: i64) needs { loudmouth.win.Win } {
+    if w <= l.w && h <= l.h { return }
+    let nw = std.num.max(w, std.num.max(l.w, 1024))
+    let nh = std.num.max(h, std.num.max(l.h, 128))
+    let bits: u64 = 0
+    let bitmap = loudmouth.win.Win.dib_section(0, loudmouth.win.BitmapInfo { w: nw.to_i32(), h: -(nh.to_i32()) }, 0, mut bits, 0, 0)
+    if bitmap == 0 { return }
+    let _ = loudmouth.win.Win.select(l.dc, bitmap)
+    if l.bitmap != 0 { let _ = loudmouth.win.Win.delete_object(l.bitmap) }
+    l.bitmap = bitmap
+    l.bits = bits
+    l.w = nw
+    l.h = nh
+    let _ = loudmouth.win.Win.back_mode(l.dc, 1)
+    let _ = loudmouth.win.Win.text_color(l.dc, 0xFFFFFF)
+}
+
+fn Letters.font(mut l: Letters, f: Font, scale: f32) -> u64 needs { loudmouth.win.Win } {
+    for m in l.fonts { if m.font == f && m.scale == scale { return m.handle } }
+    let face = loudmouth.win.wide(if f.icon { "Phosphor" } else { "Segoe UI" })
+    let handle = loudmouth.win.Win.font(-(std.f32.round(f.size * scale).to_i32()), 0, 0, 0, if f.bold { 700 } else { 400 }, 0, 0, 0, 1, 0, 0, 4, 0, face)
+    l.fonts.push(Made { font: f, scale, handle })
+    handle
+}
+
+const NOWHERE: u64 = 0xFFFF_FFFF
+// how long text is handled
+const FREE: u64 = 0
+const ONE_LINE: u64 = 1
+const WRAPPED: u64 = 3
+
+/// Finds or draws a piece of text. `width` (in points) limits it: cut to one line, to two, or
+/// wrapped onto as many as it takes.
+fn Letters.run(mut l: Letters, f: Font, text: str, width: f32, lines: u64, scale: f32) -> u64 needs { loudmouth.win.Win } {
+    let kind = if lines == FREE { "" } else { "$lines ${std.f32.round(width * scale).to_i64()}" }
+    let key = "${f.size} ${f.bold} $scale $kind|$text"
+    let known = l.find.get(key) ?? NOWHERE
+    if known != NOWHERE {
+        l.runs[known].used = l.frame
+        return known
+    }
+    let limit = std.num.max(std.f32.round(width * scale).to_i64(), 1)
+    let s = loudmouth.win.wide(text)
+    let n = (s.len() - 1).to_i32()
+    l.room(16, 16)
+    let _ = loudmouth.win.Win.select(l.dc, l.font(f, scale))
+    // DT_NOPREFIX everywhere; then single line, or word break with whole lines only
+    let flags: u32 = 0x800 | (if lines == FREE { 0x20u32 } else if lines == ONE_LINE { 0x8020u32 } else if lines == WRAPPED { 0x10u32 } else { 0xA010u32 })
+    let r = loudmouth.win.Rect { right: if lines == FREE { 30000 } else { limit.to_i32() }, bottom: 30000 }
+    let line = loudmouth.win.Rect { right: 30000, bottom: 30000 }
+    let _ = loudmouth.win.Win.draw_text(l.dc, s, n, mut r, (flags & ~0x8000u32) | 0x400)
+    if lines == 2 {
+        let _ = loudmouth.win.Win.draw_text(l.dc, s, n, mut line, 0xC20)
+        if r.bottom > 2 * line.bottom { r.bottom = 2 * line.bottom }
+        r.right = limit.to_i32()
+    }
+    // room for letters that lean out of their box
+    let w = std.num.min(r.right.to_i64() + 4, 4000)
+    if lines == ONE_LINE { w = std.num.min(w, limit + 4) }
+    // some systems measure a wrapped line a little short of what they draw
+    if lines == WRAPPED { w = limit + 4 }
+    let h = std.num.min(r.bottom.to_i64(), 2000)
+    let mask: Vec<u8> = Vec.filled((w * h).to_u64(), 0)
+    if w > 0 && h > 0 && n > 0 {
+        l.room(w, h)
+        let _ = loudmouth.win.Win.select(l.dc, l.font(f, scale))
+        let stride = l.w.to_u64()
+        let size = stride * h.to_u64()
+        l.raw = Vec.filled(size, 0)
+        let _ = loudmouth.win.Win.flush()
+        let _ = loudmouth.win.Win.poke_pixels(l.bits, l.raw, size * 4)
+        let at = loudmouth.win.Rect { left: 1, top: 0, right: (if lines == FREE { w - 1 } else { std.num.min(limit + 1, w) }).to_i32(), bottom: h.to_i32() }
+        let _ = loudmouth.win.Win.draw_text(l.dc, s, n, mut at, flags | (if lines == FREE { 0x100u32 } else { 0u32 }))
+        let _ = loudmouth.win.Win.flush()
+        let _ = loudmouth.win.Win.peek32s(mut l.raw, l.bits, size * 4)
+        for y in 0..h.to_u64() { for x in 0..w.to_u64() { mask[y * w.to_u64() + x] = ((l.raw[y * stride + x] >> 8) & 0xFF).to_u8() } }
+    }
+    if l.runs.len() > 900 { l.tidy() }
+    l.runs.push(Run { w: std.num.max(w - 4, 0), h, mask, used: l.frame, key: key.clone() })
+    let _ = l.find.insert(key, l.runs.len() - 1)
+    l.runs.len() - 1
+}
+
+/// Forgets text that hasn't been drawn for a while.
+fn Letters.tidy(mut l: Letters) {
+    let oldest = l.frame.saturating_sub(20)
+    l.runs.retain { r => r.used >= oldest }
+    l.find = std.Map.new()
+    for i in 0..l.runs.len() { let _ = l.find.insert(l.runs[i].key.clone(), i) }
+}
+
+/// Puts a kept piece of text on the canvas, its top left corner at (x, y) pixels.
+fn Canvas.stamp(mut c: Canvas, r: Run, x: i64, y: i64, rgb: u32) {
+    let rw = r.w + 4
+    let left = x - 1
+    let x0 = std.num.max(left, c.clip.x0)
+    let x1 = std.num.min(left + rw, c.clip.x1)
+    for py in std.num.max(y, c.clip.y0)..std.num.min(y + r.h, c.clip.y1) {
+        let row = (py - y) * rw - left
+        for px in x0..x1 {
+            let m = r.mask[(row + px).to_u64()].to_u32()
+            if m != 0 { c.dot(px, py, rgb, m + (m >> 7)) }
+        }
+    }
+}

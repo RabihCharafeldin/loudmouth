@@ -1,0 +1,664 @@
+/// An Ogg Vorbis decoder, written from the Vorbis I specification.
+namespace loudmouth.codec
+
+/// Reads bits, least significant first. Past the end it reads zeros and sets `over`.
+struct LsbBits { pos: u64 = 0, over: bool = false }
+
+/// Up to 32 bits.
+fn LsbBits.get(mut b: LsbBits, d: [u8], n: u32) -> u32 {
+    if n == 0 { return 0 }
+    let i = b.pos >> 3
+    let shift = b.pos & 7
+    b.pos += n.to_u64()
+    if b.pos > d.len() * 8 {
+        b.over = true
+        return 0
+    }
+    let v = le32(d, i).to_u64() | (byte_at(d, i + 4).to_u64() << 32)
+    ((v >> shift) & ((1u64 << n) - 1)).to_u32()
+}
+
+/// How many bits it takes to write `v`.
+fn ilog(v: u64) -> u32 {
+    let n: u32 = 0
+    let x = v
+    while x > 0 {
+        n += 1
+        x = x >> 1
+    }
+    n
+}
+
+const FAST: u32 = 10
+
+/// A codebook: a Huffman tree, and the vector each entry stands for.
+struct Book {
+    dims: u64
+    /// For every value of the next ten bits: the entry (times 16) plus how long its code is, or a
+    /// tree node to go on from (negative), or -1 for no such code.
+    fast: Vec<i64>
+    /// The tree: two children per node; positive is the next node, negative is -(entry + 1).
+    tree: Vec<i64>
+    vectors: Vec<f32>
+}
+
+fn read_book(d: [u8], mut b: LsbBits) -> Book fails { Bad } {
+    if b.get(d, 24) != 0x564342 { fail Bad { why: "the Ogg file is damaged" } }
+    let dims = b.get(d, 16).to_u64()
+    let entries = b.get(d, 24).to_u64()
+    // real books are far smaller; a damaged one could ask for all the memory there is
+    if dims == 0 || entries == 0 || entries * dims > 4_000_000 { fail Bad { why: "the Ogg file is damaged" } }
+    let lengths: Vec<u32> = Vec.with_capacity(entries)
+    if b.get(d, 1) == 1 {
+        let len = b.get(d, 5) + 1
+        while lengths.len() < entries {
+            let n = b.get(d, ilog(entries - lengths.len())).to_u64()
+            if b.over || lengths.len() + n > entries || len > 32 { fail Bad { why: "the Ogg file is damaged" } }
+            for _ in 0..n { lengths.push(len) }
+            len += 1
+        }
+    } else {
+        let sparse = b.get(d, 1) == 1
+        for _ in 0..entries {
+            if sparse && b.get(d, 1) == 0 { lengths.push(0) } else { lengths.push(b.get(d, 5) + 1) }
+        }
+    }
+    if b.over { fail Bad { why: "the Ogg file is damaged" } }
+    // hand out the codes in order, each the lowest free one of its length
+    let tree: Vec<i64> = [0, 0]
+    let free: [u64; 33] = [0; 33]
+    let used: u64 = 0
+    let only: u64 = 0
+    for e in 0..entries {
+        let len = lengths[e].to_u64()
+        if len == 0 { continue }
+        used += 1
+        only = e
+        let code: u64 = 0
+        if used == 1 {
+            for l in 1..=len { free[l] = 1u64 << (32 - l) }
+        } else {
+            let z = len
+            while z > 0 && free[z] == 0 { z -= 1 }
+            if z == 0 { fail Bad { why: "the Ogg file is damaged" } }
+            code = free[z]
+            free[z] = 0
+            let y = len
+            while y > z {
+                free[y] = code + (1u64 << (32 - y))
+                y -= 1
+            }
+        }
+        // walk down the tree, first bit first
+        let node: u64 = 0
+        for k in 0..len {
+            let bit = (code >> (31 - k)) & 1
+            let slot = node * 2 + bit
+            if k + 1 == len { tree[slot] = -(e.to_i64()) - 1 } else {
+                if tree[slot] == 0 {
+                    tree[slot] = (tree.len() / 2).to_i64()
+                    tree.push(0)
+                    tree.push(0)
+                }
+                if tree[slot] < 0 { fail Bad { why: "the Ogg file is damaged" } }
+                node = tree[slot].to_u64()
+            }
+        }
+    }
+    // a book with a single entry has a one-bit code whichever way the bit goes
+    if used == 1 && lengths[only] == 1 { tree[1] = tree[0] }
+
+    let vectors: Vec<f32> = []
+    let kind = b.get(d, 4)
+    if kind == 1 || kind == 2 {
+        let low = vorbis_float(b.get(d, 32))
+        let delta = vorbis_float(b.get(d, 32))
+        let bits = b.get(d, 4) + 1
+        let running = b.get(d, 1) == 1
+        let count = if kind == 1 { lattice(entries, dims) } else { entries * dims }
+        let steps: Vec<f32> = Vec.with_capacity(count)
+        for _ in 0..count { steps.push(b.get(d, bits).to_f32()) }
+        if b.over { fail Bad { why: "the Ogg file is damaged" } }
+        vectors = Vec.with_capacity(entries * dims)
+        for e in 0..entries {
+            let last: f32 = 0.0
+            let div: u64 = 1
+            for k in 0..dims {
+                let at = if kind == 1 { e / div % count } else { e * dims + k }
+                let v = steps[at] * delta + low + last
+                vectors.push(v)
+                if running { last = v }
+                if kind == 1 && div <= entries { div *= count }
+            }
+        }
+    }
+    let fast: Vec<i64> = Vec.with_capacity(1024)
+    for i in 0..1024u64 {
+        let node: u64 = 0
+        let got: i64 = -1
+        for k in 0..FAST.to_u64() {
+            let next = tree[node * 2 + ((i >> k) & 1)]
+            if next < 0 {
+                got = (-next - 1) * 16 + (k + 1).to_i64()
+                break
+            }
+            if next == 0 { break }
+            node = next.to_u64()
+            if k + 1 == FAST.to_u64() { got = -(node.to_i64()) - 1 }
+        }
+        fast.push(got)
+    }
+    Book { dims, fast, tree, vectors }
+}
+
+fn vorbis_float(x: u32) -> f32 {
+    let mantissa = (x & 0x1FFFFF).to_f64()
+    let exp = ((x >> 21) & 0x3FF).to_f64() - 788.0
+    let v = std.f64.pow(2.0, exp) * mantissa
+    (if (x >> 31) == 1 { -v } else { v }).to_f32()
+}
+
+/// The largest n with n^dims <= entries.
+fn lattice(entries: u64, dims: u64) -> u64 {
+    let n: u64 = 1
+    loop {
+        let p: u64 = 1
+        for _ in 0..dims {
+            p *= n + 1
+            if p > entries { return n }
+        }
+        n += 1
+    }
+}
+
+/// Reads one entry; `None` when the packet has run out.
+fn Book.entry(k: Book, d: [u8], mut b: LsbBits) -> Option<u64> {
+    let left = (d.len() * 8).saturating_sub(b.pos)
+    if left == 0 {
+        b.over = true
+        return .None
+    }
+    let i = b.pos >> 3
+    let peek = ((le32(d, i) >> (b.pos & 7).to_u32()) & 1023).to_u64()
+    let hit = k.fast[peek]
+    if hit >= 0 {
+        let len = (hit & 15).to_u64()
+        b.pos += len
+        if len > left {
+            b.over = true
+            return .None
+        }
+        return .Some((hit >> 4).to_u64())
+    }
+    if hit == -1 {
+        b.over = true
+        return .None
+    }
+    let node = (-hit - 1).to_u64()
+    b.pos += FAST.to_u64()
+    loop {
+        let bit = b.get(d, 1).to_u64()
+        if b.over { return .None }
+        let next = k.tree[node * 2 + bit]
+        if next < 0 { return .Some((-next - 1).to_u64()) }
+        if next == 0 {
+            b.over = true
+            return .None
+        }
+        node = next.to_u64()
+    }
+}
+
+struct Floor {
+    /// The class of each partition.
+    partitions: Vec<u64>
+    class_dims: Vec<u64>, class_bits: Vec<u32>, class_book: Vec<u64>
+    /// Eight per class: the book plus one, or 0 for none.
+    sub_books: Vec<u64>
+    multiplier: u64
+    x: Vec<u64>
+    /// The points in order of x, and each point's nearest neighbours among the earlier ones.
+    order: Vec<u64>, below: Vec<u64>, above: Vec<u64>
+}
+
+struct Residue {
+    kind: u32, begin: u64, end: u64, part: u64, classes: u64, class_book: u64
+    /// Eight per class: the book plus one, or 0 for none.
+    books: Vec<u64>
+}
+
+struct Mapping { couplings: Vec<(u64, u64)>, mux: Vec<u64>, floors: Vec<u64>, residues: Vec<u64> }
+@derive(Copy)
+struct Mode { long: bool, mapping: u64 }
+
+struct Setup {
+    channels: u64, rate: u64
+    short: u64, long: u64
+    books: Vec<Book>, floors: Vec<Floor>, residues: Vec<Residue>, mappings: Vec<Mapping>, modes: Vec<Mode>
+}
+
+fn read_floor(d: [u8], mut b: LsbBits) -> Floor fails { Bad } {
+    if b.get(d, 16) != 1 { fail Bad { why: "this very old kind of Ogg Vorbis isn't supported" } }
+    let f = Floor { partitions: [], class_dims: [], class_bits: [], class_book: [], sub_books: [], multiplier: 1, x: [], order: [], below: [], above: [] }
+    let count = b.get(d, 5).to_u64()
+    let classes: u64 = 0
+    for _ in 0..count {
+        let c = b.get(d, 4).to_u64()
+        classes = std.num.max(classes, c + 1)
+        f.partitions.push(c)
+    }
+    for _ in 0..classes {
+        f.class_dims.push(b.get(d, 3).to_u64() + 1)
+        let bits = b.get(d, 2)
+        f.class_bits.push(bits)
+        f.class_book.push(if bits > 0 { b.get(d, 8).to_u64() } else { 0 })
+        for s in 0..8u64 { f.sub_books.push(if s < (1u64 << bits) { b.get(d, 8).to_u64() } else { 0 }) }
+    }
+    f.multiplier = b.get(d, 2).to_u64() + 1
+    let bits = b.get(d, 4)
+    f.x.push(0)
+    f.x.push(1u64 << bits)
+    for i in 0..count {
+        for _ in 0..f.class_dims[f.partitions[i]] { f.x.push(b.get(d, bits).to_u64()) }
+    }
+    let n = f.x.len()
+    let done: Vec<bool> = Vec.filled(n, false)
+    for _ in 0..n {
+        let best = n
+        for i in 0..n { if !done[i] && (best == n || f.x[i] < f.x[best]) { best = i } }
+        done[best] = true
+        f.order.push(best)
+    }
+    for i in 0..n {
+        let lo: u64 = 0
+        let hi: u64 = 1
+        for j in 0..i {
+            if f.x[j] < f.x[i] && f.x[j] > f.x[lo] { lo = j }
+            if f.x[j] > f.x[i] && f.x[j] < f.x[hi] { hi = j }
+        }
+        f.below.push(lo)
+        f.above.push(hi)
+    }
+    f
+}
+
+fn read_setup(d: [u8], channels: u64, rate: u64, short: u64, long: u64) -> Setup fails { Bad } {
+    let b = LsbBits { pos: 56 }
+    let s = Setup { channels, rate, short, long, books: [], floors: [], residues: [], mappings: [], modes: [] }
+    for _ in 0..(b.get(d, 8) + 1) { s.books.push(read_book(d, mut b)?) }
+    for _ in 0..(b.get(d, 6) + 1) { let _ = b.get(d, 16) }
+    for _ in 0..(b.get(d, 6) + 1) { s.floors.push(read_floor(d, mut b)?) }
+    for _ in 0..(b.get(d, 6) + 1) {
+        let kind = b.get(d, 16)
+        let begin = b.get(d, 24).to_u64()
+        let end = b.get(d, 24).to_u64()
+        let part = b.get(d, 24).to_u64() + 1
+        let classes = b.get(d, 6).to_u64() + 1
+        let class_book = b.get(d, 8).to_u64()
+        let r = Residue { kind, begin, end, part, classes, class_book, books: [] }
+        let cascade: Vec<u32> = []
+        for _ in 0..classes {
+            let low = b.get(d, 3)
+            let high = if b.get(d, 1) == 1 { b.get(d, 5) } else { 0 }
+            cascade.push((high << 3) | low)
+        }
+        for c in cascade {
+            for k in 0..8u32 { r.books.push(if ((c >> k) & 1) == 1 { b.get(d, 8).to_u64() + 1 } else { 0 }) }
+        }
+        if kind > 2 || class_book >= s.books.len() { fail Bad { why: "the Ogg file is damaged" } }
+        s.residues.push(move r)
+    }
+    for _ in 0..(b.get(d, 6) + 1) {
+        let _ = b.get(d, 16)
+        let submaps = if b.get(d, 1) == 1 { b.get(d, 4).to_u64() + 1 } else { 1 }
+        let m = Mapping { couplings: [], mux: [], floors: [], residues: [] }
+        if b.get(d, 1) == 1 {
+            let bits = ilog(channels - 1)
+            for _ in 0..(b.get(d, 8) + 1) {
+                let mag = b.get(d, bits).to_u64()
+                let ang = b.get(d, bits).to_u64()
+                if mag >= channels || ang >= channels { fail Bad { why: "the Ogg file is damaged" } }
+                m.couplings.push((mag, ang))
+            }
+        }
+        let _ = b.get(d, 2)
+        for _ in 0..channels { m.mux.push(if submaps > 1 { b.get(d, 4).to_u64() } else { 0 }) }
+        for _ in 0..submaps {
+            let _ = b.get(d, 8)
+            m.floors.push(b.get(d, 8).to_u64())
+            m.residues.push(b.get(d, 8).to_u64())
+        }
+        s.mappings.push(move m)
+    }
+    for _ in 0..(b.get(d, 6) + 1) {
+        let long_block = b.get(d, 1) == 1
+        let _ = b.get(d, 32)
+        s.modes.push(Mode { long: long_block, mapping: b.get(d, 8).to_u64() })
+    }
+    if b.over || !sound_setup(s) { fail Bad { why: "the Ogg file is damaged" } }
+    s
+}
+
+/// Does everything the setup refers to exist? A damaged file can say anything.
+fn sound_setup(s: Setup) -> bool {
+    let books = s.books.len()
+    for f in s.floors {
+        for c in 0..f.class_dims.len() {
+            if f.class_bits[c] > 0 && f.class_book[c] >= books { return false }
+            for k in 0..8u64 { if f.sub_books[c * 8 + k] > books { return false } }
+        }
+        // two points in the same place can't be joined by a line
+        for i in 0..f.x.len() { for j in 0..i { if f.x[i] == f.x[j] { return false } } }
+    }
+    for r in s.residues {
+        if r.end < r.begin || r.class_book >= books || s.books[r.class_book].dims == 0 { return false }
+        for k in r.books { if k > books || (k > 0 && (s.books[k - 1].dims == 0 || s.books[k - 1].vectors.len() == 0)) { return false } }
+    }
+    for m in s.mappings {
+        for i in 0..m.floors.len() { if m.floors[i] >= s.floors.len() || m.residues[i] >= s.residues.len() { return false } }
+        for x in m.mux { if x >= m.floors.len() { return false } }
+        for pair in m.couplings { if pair.0 == pair.1 { return false } }
+    }
+    for m in s.modes { if m.mapping >= s.mappings.len() { return false } }
+    true
+}
+
+const FLOOR_RANGE: [i64; 4] = [256, 128, 86, 64]
+
+/// Reads one channel's floor curve into `curve`. False when the channel is silent.
+fn read_curve(s: Setup, f: Floor, d: [u8], mut b: LsbBits, mut curve: Vec<f32>, n: u64) -> bool {
+    if b.get(d, 1) == 0 || b.over { return false }
+    let range = FLOOR_RANGE[f.multiplier - 1]
+    let bits = ilog((range - 1).to_u64())
+    let y: Vec<i64> = [b.get(d, bits).to_i64(), b.get(d, bits).to_i64()]
+    for c in f.partitions {
+        let sub_bits = f.class_bits[c]
+        let value: u64 = 0
+        if sub_bits > 0 { value = s.books[f.class_book[c]].entry(d, mut b) ?? 0 }
+        for _ in 0..f.class_dims[c] {
+            let book = f.sub_books[c * 8 + (value & ((1u64 << sub_bits) - 1))]
+            value = value >> sub_bits
+            y.push(if book > 0 { (s.books[book - 1].entry(d, mut b) ?? 0).to_i64() } else { 0 })
+        }
+    }
+    if b.over { return false }
+    // each point is stored as its distance from the line between its neighbours
+    let points = f.x.len()
+    let used: Vec<bool> = Vec.filled(points, true)
+    let at: Vec<i64> = y.slice(0, 2)
+    for i in 2..points {
+        let lo = f.below[i]
+        let hi = f.above[i]
+        let guess = line_at(f.x[lo].to_i64(), at[lo], f.x[hi].to_i64(), at[hi], f.x[i].to_i64())
+        let v = y[i]
+        let high_room = range - guess
+        let low_room = guess
+        let room = std.num.min(high_room, low_room) * 2
+        if v == 0 {
+            used[i] = false
+            at.push(guess)
+        } else {
+            used[lo] = true
+            used[hi] = true
+            at.push(if v >= room { (if high_room > low_room { v - low_room + guess } else { guess - v + high_room - 1 }) }
+                else if (v & 1) == 1 { guess - (v + 1) / 2 } else { guess + v / 2 })
+        }
+    }
+    let lx: i64 = 0
+    let ly = at[0] * f.multiplier.to_i64()
+    for o in f.order {
+        if o == 0 || !used[o] { continue }
+        let hx = f.x[o].to_i64()
+        let hy = at[o] * f.multiplier.to_i64()
+        draw_line(mut curve, lx, ly, hx, hy, n)
+        lx = hx
+        ly = hy
+    }
+    if lx < n.to_i64() { draw_line(mut curve, lx, ly, n.to_i64(), ly, n) }
+    true
+}
+
+fn line_at(x0: i64, y0: i64, x1: i64, y1: i64, x: i64) -> i64 {
+    let dy = y1 - y0
+    let off = std.num.max(dy, -dy) * (x - x0) / (x1 - x0)
+    if dy < 0 { y0 - off } else { y0 + off }
+}
+
+fn draw_line(mut curve: Vec<f32>, x0: i64, y0: i64, x1: i64, y1: i64, n: u64) {
+    let dx = x1 - x0
+    if dx <= 0 { return }
+    let dy = y1 - y0
+    let base = dy / dx
+    let step = if dy < 0 { base - 1 } else { base + 1 }
+    let rest = std.num.max(dy, -dy) - std.num.max(base, -base) * dx
+    let y = y0
+    let err: i64 = 0
+    for x in x0..std.num.min(x1, n.to_i64()) {
+        curve[x.to_u64()] = FLOOR_DB[std.num.clamp(y, 0, 255).to_u64()]
+        err += rest
+        if err >= dx {
+            err -= dx
+            y += step
+        } else { y += base }
+    }
+}
+
+/// Reads the fine detail for `count` channels' spectra, laid one after the other in `out`.
+fn read_residue(s: Setup, r: Residue, d: [u8], mut b: LsbBits, mut out: Vec<f32>, skip: [bool], n: u64) {
+    let channels = skip.len()
+    let flat = r.kind == 2
+    let streams = if flat { 1u64 } else { channels }
+    let size = if flat { n * channels } else { n }
+    if flat {
+        let any = false
+        for x in skip { if !x { any = true } }
+        if !any { return }
+    }
+    let begin = std.num.min(r.begin, size)
+    let end = std.num.min(r.end, size)
+    let parts = (end - begin) / r.part
+    if parts == 0 { return }
+    let classbook = s.books[r.class_book].dims
+    let classes: Vec<u64> = Vec.filled((parts + classbook) * streams, 0)
+    let row = parts + classbook
+    for pass in 0..8u64 {
+        let p: u64 = 0
+        while p < parts {
+            if pass == 0 {
+                for j in 0..streams {
+                    if !flat && skip[j] { continue }
+                    let .Some(word) = s.books[r.class_book].entry(d, mut b) else { return }
+                    let left = word
+                    for i in 0..classbook {
+                        let k = classbook - 1 - i
+                        classes[j * row + p + k] = left % r.classes
+                        left = left / r.classes
+                    }
+                }
+            }
+            for i in 0..classbook {
+                if p >= parts { break }
+                for j in 0..streams {
+                    if !flat && skip[j] { continue }
+                    let book_id = r.books[classes[j * row + p] * 8 + pass]
+                    if book_id == 0 { continue }
+                    let dims = s.books[book_id - 1].dims
+                    let at = begin + p * r.part
+                    if r.kind == 0 {
+                        let step = r.part / dims
+                        for k in 0..step {
+                            let .Some(e) = s.books[book_id - 1].entry(d, mut b) else { return }
+                            for m in 0..dims { out[j * n + at + k + m * step] += s.books[book_id - 1].vectors[e * dims + m] }
+                        }
+                    } else {
+                        let k: u64 = 0
+                        while k < r.part {
+                            let .Some(e) = s.books[book_id - 1].entry(d, mut b) else { return }
+                            for m in 0..dims {
+                                if k >= r.part { break }
+                                let v = s.books[book_id - 1].vectors[e * dims + m]
+                                // kind 2 deals the channels out sample by sample
+                                if flat { out[(at + k) % channels * n + (at + k) / channels] += v } else { out[j * n + at + k] += v }
+                                k += 1
+                            }
+                        }
+                    }
+                }
+                p += 1
+            }
+        }
+    }
+}
+
+/// The slope from silence to full, for a crossfade of `n / 2` samples.
+fn slope(n: u64) -> Vec<f32> {
+    let half = n / 2
+    let out: Vec<f32> = Vec.with_capacity(half)
+    let pi: f64 = 3.141592653589793
+    for i in 0..half {
+        let s = std.f64.sin((i.to_f64() + 0.5) / half.to_f64() * pi / 2.0)
+        out.push(std.f64.sin(pi / 2.0 * s * s).to_f32())
+    }
+    out
+}
+
+pub const VORBIS_MAGIC: [u8; 7] = [1, 0x76, 0x6F, 0x72, 0x62, 0x69, 0x73]
+
+pub fn vorbis_seconds(d: [u8]) -> Option<f64> {
+    if !is_ogg_page(d, 0) { return .None }
+    let i = 27 + d[26].to_u64()
+    if i + 16 > d.len() || d[i..(i + 7)] != VORBIS_MAGIC { return .None }
+    let rate = le32(d, i + 12)
+    if rate == 0 { return .None }
+    .Some(ogg_end(d).to_f64() / rate.to_f64())
+}
+
+pub fn decode_vorbis(file: [u8]) -> Pcm fails { Bad } {
+    let .Some(stream) = read_ogg(file, VORBIS_MAGIC) else { fail Bad { why: "it isn't an Ogg Vorbis file" } }
+    if stream.packets.len() < 4 || stream.packets[0].len() < 30 { fail Bad { why: "the file contains no audio" } }
+    let head: [u8] = stream.packets[0]
+    let channels = head[11].to_u64()
+    let rate = le32(head, 12).to_u64()
+    let short = 1u64 << (head[28] & 15)
+    let long = 1u64 << (head[28] >> 4)
+    if channels == 0 || rate == 0 || short < 64 || long > 8192 || short > long { fail Bad { why: "the Ogg file is damaged" } }
+    let s = read_setup(stream.packets[2], channels, rate, short, long)?
+    let mdct_short = Imdct.new(short / 2)
+    let mdct_long = Imdct.new(long / 2)
+    let slope_short = slope(short)
+    let slope_long = slope(long)
+    let mode_bits = ilog(s.modes.len() - 1)
+    let half_max = long / 2
+    let spectra: Vec<f32> = Vec.filled(half_max * channels, 0.0)
+    let part: Vec<f32> = Vec.filled(half_max * channels, 0.0)
+    let curves: Vec<Vec<f32>> = []
+    let blocks: Vec<Vec<f32>> = []
+    let before: Vec<Vec<f32>> = []
+    for _ in 0..channels {
+        curves.push(Vec.filled(half_max, 0.0))
+        blocks.push(Vec.filled(long, 0.0))
+        before.push(Vec.filled(long, 0.0))
+    }
+    let before_n: u64 = 0
+    let out: Vec<f32> = Vec.with_capacity(std.num.min(stream.end, 200_000_000) * 2 + 8192)
+    for pi in 3..stream.packets.len() {
+        let d: [u8] = stream.packets[pi]
+        let b = LsbBits {}
+        if b.get(d, 1) != 0 || d.len() == 0 { continue }
+        let mode_id = b.get(d, mode_bits).to_u64()
+        if b.over || mode_id >= s.modes.len() { continue }
+        let mode = s.modes[mode_id]
+        let n = if mode.long { long } else { short }
+        let half = n / 2
+        let left_n = n
+        let right_n = n
+        if mode.long {
+            if b.get(d, 1) == 0 { left_n = short }
+            if b.get(d, 1) == 0 { right_n = short }
+        }
+        let silent: Vec<bool> = []
+        for c in 0..channels {
+            let floor = s.mappings[mode.mapping].floors[s.mappings[mode.mapping].mux[c]]
+            silent.push(!read_curve(s, s.floors[floor], d, mut b, mut curves[c], half))
+        }
+        // channels stored together are read together
+        let unread: Vec<bool> = silent.clone()
+        for pair in s.mappings[mode.mapping].couplings {
+            if !silent[pair.0] || !silent[pair.1] {
+                unread[pair.0] = false
+                unread[pair.1] = false
+            }
+        }
+        for i in 0..(half * channels) { spectra[i] = 0.0 }
+        for sub in 0..s.mappings[mode.mapping].residues.len() {
+            let who: Vec<u64> = []
+            let skip: Vec<bool> = []
+            for c in 0..channels {
+                if s.mappings[mode.mapping].mux[c] == sub {
+                    who.push(c)
+                    skip.push(unread[c])
+                }
+            }
+            if who.len() == 0 { continue }
+            for i in 0..(half * who.len()) { part[i] = 0.0 }
+            read_residue(s, s.residues[s.mappings[mode.mapping].residues[sub]], d, mut b, mut part, skip, half)
+            for k in 0..who.len() { for i in 0..half { spectra[who[k] * half + i] = part[k * half + i] } }
+        }
+        let pairs: [(u64, u64)] = s.mappings[mode.mapping].couplings
+        for q in 0..pairs.len() {
+            let pair = pairs[pairs.len() - 1 - q]
+            for i in 0..half {
+                let m = spectra[pair.0 * half + i]
+                let a = spectra[pair.1 * half + i]
+                let nm = m
+                let na = m
+                if m > 0.0 {
+                    if a > 0.0 { na = m - a } else { nm = m + a }
+                } else {
+                    if a > 0.0 { na = m + a } else { nm = m - a }
+                }
+                spectra[pair.0 * half + i] = nm
+                spectra[pair.1 * half + i] = na
+            }
+        }
+        for c in 0..channels {
+            for i in 0..half { spectra[c * half + i] = if silent[c] { 0.0 } else { spectra[c * half + i] * curves[c][i] } }
+            let lines: [f32] = spectra.view_of()[(c * half)..(c * half + half)]
+            if mode.long { mdct_long.run(lines, mut blocks[c]) } else { mdct_short.run(lines, mut blocks[c]) }
+            // fade in over the overlap with the block before, and out over the one after
+            let l0 = n / 4 - left_n / 4
+            let r0 = 3 * n / 4 - right_n / 4
+            for i in 0..l0 { blocks[c][i] = 0.0 }
+            for i in 0..(left_n / 2) { blocks[c][l0 + i] *= if left_n == short { slope_short[i] } else { slope_long[i] } }
+            for i in 0..(right_n / 2) { blocks[c][r0 + i] *= if right_n == short { slope_short[right_n / 2 - 1 - i] } else { slope_long[right_n / 2 - 1 - i] } }
+            for i in (r0 + right_n / 2)..n { blocks[c][i] = 0.0 }
+        }
+        if before_n > 0 {
+            // from the middle of the previous block to the middle of this one
+            let count = before_n / 4 + n / 4
+            let start = (3 * before_n / 4).to_i64() - (n / 4).to_i64()
+            let right_c = if channels > 1 { 1u64 } else { 0u64 }
+            for i in 0..count {
+                let t = before_n / 2 + i
+                let u = t.to_i64() - start
+                let l: f32 = 0.0
+                let r: f32 = 0.0
+                if t < before_n {
+                    l += before[0][t]
+                    r += before[right_c][t]
+                }
+                if u >= 0 {
+                    l += blocks[0][u.to_u64()]
+                    r += blocks[right_c][u.to_u64()]
+                }
+                out.push(l)
+                out.push(r)
+            }
+        }
+        for c in 0..channels { for i in 0..n { before[c][i] = blocks[c][i] } }
+        before_n = n
+    }
+    if stream.end > 0 && stream.end * 2 < out.len() { out.truncate(stream.end * 2) }
+    if out.len() == 0 { fail Bad { why: "the file contains no audio" } }
+    Pcm { data: out, rate }
+}

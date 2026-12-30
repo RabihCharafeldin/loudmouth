@@ -1,0 +1,196 @@
+/// `config.json`, in the format Loudmouth has used from the start.
+namespace loudmouth.app
+
+@derive(Copy, Eq)
+pub enum Corner { TopLeft, TopCentre, TopRight, BottomLeft, BottomCentre, BottomRight }
+
+pub const CORNERS: [Corner; 6] = [.TopLeft, .TopCentre, .TopRight, .BottomLeft, .BottomCentre, .BottomRight]
+const CORNER_KEYS: [str; 6] = ["top-left", "top-centre", "top-right", "bottom-left", "bottom-centre", "bottom-right"]
+pub const CORNER_TITLES: [str; 6] = ["Top left", "Top centre", "Top right", "Bottom left", "Bottom centre", "Bottom right"]
+
+pub fn Corner.index(c: Corner) -> u64 {
+    for i in 0..6u64 { if CORNERS[i] == c { return i } }
+    2
+}
+
+/// One sound's own settings.
+pub struct SoundSettings { file: str, hotkey: Option<Hotkey> = .None, volume: i64 = 100 }
+/// A hotkey that picks a voice.
+pub struct VoiceKey { id: str, hotkey: Hotkey }
+
+pub struct Config {
+    mic_device: str = "", out_device: str = "", mon_device: str = ""
+    /// Percent, 0 to 200.
+    mic_volume: i64 = 100, sfx_volume: i64 = 70, mon_volume: i64 = 50
+    mic_on: bool = true, monitor_on: bool = true
+    stop_hotkey: Option<Hotkey> = .None
+    /// The window's size and position as `WIDTHxHEIGHT+X+Y` in screen pixels.
+    geometry: str = ""
+    sounds: Vec<SoundSettings> = []
+    voice: loudmouth.voice.Settings = loudmouth.voice.Settings {}
+    /// Switches the voice changer on and off.
+    voice_hotkey: Option<Hotkey> = .None
+    voice_hotkeys: Vec<VoiceKey> = []
+    /// Become Windows' default microphone while open, and give it back on closing.
+    take_over_mic: bool = true
+    /// The microphone to give the default back to: Windows' id for it, and its name.
+    real_mic: str = "", real_mic_name: str = ""
+    /// The voices that "next voice" and "previous voice" step through (all of them when empty).
+    voice_favorites: Vec<str> = []
+    voice_next_hotkey: Option<Hotkey> = .None
+    voice_prev_hotkey: Option<Hotkey> = .None
+    /// Shows or hides the quick-switch list on top of the game.
+    overlay_hotkey: Option<Hotkey> = .None
+    /// Show the in-game card when a hotkey changes the voice.
+    overlay_on: bool = true
+    overlay_corner: Corner = .TopRight
+    /// Anything else in the file is kept as it was.
+    extra: Vec<Field> = []
+}
+
+const KNOWN: [str; 25] = ["mic_device", "out_device", "mon_device", "mic_volume", "sfx_volume", "mon_volume", "mic_on", "monitor_on",
+    "stop_hotkey", "geometry", "sounds", "voice", "voice_hotkey", "voice_hotkeys", "take_over_mic", "real_mic", "real_mic_name",
+    "voice_favorites", "voice_next_hotkey", "voice_prev_hotkey", "overlay_hotkey", "overlay_on", "overlay_corner", "", ""]
+
+fn hotkey_in(j: Json, name: str) -> Option<Hotkey> {
+    let .Some(v) = j.get(name) else { return .None }
+    as_hotkey(v)
+}
+
+fn as_hotkey(v: Json) -> Option<Hotkey> {
+    let vk = v.int("vk", 0)
+    if vk <= 0 || vk > 255 { return .None }
+    .Some(Hotkey { mods: std.num.clamp(v.int("mods", 0), 0, 15).to_u32(), vk: vk.to_u32() })
+}
+
+fn volume_in(j: Json, name: str, otherwise: i64) -> i64 { std.num.clamp(j.int(name, otherwise), 0, 200) }
+
+/// Reads the settings; missing ones get their defaults. `None` when the text isn't JSON at all.
+pub fn read_config(text: str) -> Option<Config> {
+    let .Some(j) = parse_json(text) else { return .None }
+    let .Obj(fields) = j else { return .None }
+    let c = Config {
+        mic_device: j.string("mic_device"), out_device: j.string("out_device"), mon_device: j.string("mon_device")
+        mic_volume: volume_in(j, "mic_volume", 100), sfx_volume: volume_in(j, "sfx_volume", 70), mon_volume: volume_in(j, "mon_volume", 50)
+        mic_on: j.flag("mic_on", true), monitor_on: j.flag("monitor_on", true)
+        stop_hotkey: hotkey_in(j, "stop_hotkey"), geometry: j.string("geometry")
+        voice_hotkey: hotkey_in(j, "voice_hotkey")
+        take_over_mic: j.flag("take_over_mic", true), real_mic: j.string("real_mic"), real_mic_name: j.string("real_mic_name")
+        voice_next_hotkey: hotkey_in(j, "voice_next_hotkey"), voice_prev_hotkey: hotkey_in(j, "voice_prev_hotkey")
+        overlay_hotkey: hotkey_in(j, "overlay_hotkey"), overlay_on: j.flag("overlay_on", true)
+    }
+    let corner = j.string("overlay_corner")
+    for i in 0..6u64 { if CORNER_KEYS[i] == corner { c.overlay_corner = CORNERS[i] } }
+    if j.get("sounds") is .Some(v) {
+        if v is .Obj(list) { for f in list { c.sounds.push(SoundSettings { file: f.name.clone(), hotkey: hotkey_in(f.value, "hotkey"), volume: volume_in(f.value, "volume", 100) }) } }
+    }
+    if j.get("voice_hotkeys") is .Some(v) {
+        if v is .Obj(list) { for f in list { if as_hotkey(f.value) is .Some(hk) { c.voice_hotkeys.push(VoiceKey { id: f.name.clone(), hotkey: hk }) } } }
+    }
+    if j.get("voice_favorites") is .Some(v) {
+        if v is .Arr(list) { for x in list { if x is .Str(s) { c.voice_favorites.push(s.clone()) } } }
+    }
+    if j.get("voice") is .Some(v) {
+        c.voice.enabled = v.flag("enabled", false)
+        c.voice.hear = v.flag("hear", false)
+        let preset = v.string("preset")
+        if preset.len() > 0 { c.voice.preset = preset }
+        if v.get("tweaks") is .Some(t) {
+            if t is .Obj(list) {
+                for f in list {
+                    c.voice.set_tweak(f.name, loudmouth.voice.Tweak { pitch: f.value.int("pitch", 0), effects: f.value.int("effects", 100), size: f.value.int("size", 0) })
+                }
+            }
+        }
+        if v.get("custom") is .Some(k) {
+            for i in 0..14u64 { c.voice.custom[i] = std.num.clamp(k.int(loudmouth.voice.CUSTOM_KEYS[i], loudmouth.voice.CUSTOM_START[i]), loudmouth.voice.custom_min(i), loudmouth.voice.custom_max(i)) }
+        }
+    }
+    for f in fields {
+        let known = false
+        for k in KNOWN { if f.name == k { known = true } }
+        if !known { c.extra.push(f.clone()) }
+    }
+    .Some(c)
+}
+
+fn num(name: str, v: i64) -> Field { Field { name: name.clone(), value: .Num("$v") } }
+fn flag(name: str, v: bool) -> Field { Field { name: name.clone(), value: .Bool(v) } }
+fn string(name: str, v: str) -> Field { Field { name: name.clone(), value: .Str(v.clone()) } }
+fn hotkey(name: str, hk: Option<Hotkey>) -> Field { Field { name: name.clone(), value: hotkey_json(hk) } }
+
+fn hotkey_json(hk: Option<Hotkey>) -> Json {
+    let .Some(k) = hk else { return .Null }
+    .Obj([num("mods", k.mods.to_i64()), num("vk", k.vk.to_i64())])
+}
+
+/// The whole file's text.
+pub fn Config.text(c: Config) -> str {
+    let sounds: Vec<Field> = []
+    for s in c.sounds { sounds.push(Field { name: s.file.clone(), value: .Obj([hotkey("hotkey", s.hotkey), num("volume", s.volume)]) }) }
+    let voice_keys: Vec<Field> = []
+    for k in c.voice_hotkeys { voice_keys.push(Field { name: k.id.clone(), value: hotkey_json(.Some(k.hotkey)) }) }
+    let favorites: Vec<Json> = []
+    for f in c.voice_favorites { favorites.push(.Str(f.clone())) }
+    let tweaks: Vec<Field> = []
+    for i in 0..c.voice.tweak_ids.len() {
+        let t = c.voice.tweaks[i]
+        tweaks.push(Field { name: c.voice.tweak_ids[i].clone(), value: .Obj([num("pitch", t.pitch), num("effects", t.effects), num("size", t.size)]) })
+    }
+    let custom: Vec<Field> = []
+    for i in 0..14u64 { custom.push(num(loudmouth.voice.CUSTOM_KEYS[i], c.voice.custom[i])) }
+    let all: Vec<Field> = [
+        string("mic_device", c.mic_device), string("out_device", c.out_device), string("mon_device", c.mon_device)
+        num("mic_volume", c.mic_volume), num("sfx_volume", c.sfx_volume), num("mon_volume", c.mon_volume)
+        flag("mic_on", c.mic_on), flag("monitor_on", c.monitor_on), hotkey("stop_hotkey", c.stop_hotkey), string("geometry", c.geometry)
+        Field { name: "sounds", value: .Obj(sounds) }
+        Field { name: "voice", value: .Obj([flag("enabled", c.voice.enabled), string("preset", c.voice.preset), flag("hear", c.voice.hear), Field { name: "tweaks", value: .Obj(tweaks) }, Field { name: "custom", value: .Obj(custom) }]) }
+        hotkey("voice_hotkey", c.voice_hotkey), Field { name: "voice_hotkeys", value: .Obj(voice_keys) }
+        flag("take_over_mic", c.take_over_mic), string("real_mic", c.real_mic), string("real_mic_name", c.real_mic_name)
+        Field { name: "voice_favorites", value: .Arr(favorites) }
+        hotkey("voice_next_hotkey", c.voice_next_hotkey), hotkey("voice_prev_hotkey", c.voice_prev_hotkey), hotkey("overlay_hotkey", c.overlay_hotkey)
+        flag("overlay_on", c.overlay_on), string("overlay_corner", CORNER_KEYS[c.overlay_corner.index()])
+    ]
+    for f in c.extra { all.push(f.clone()) }
+    Json.Obj(all).text()
+}
+
+/// Where a sound is in the list.
+pub fn Config.sound(c: Config, file: str) -> Option<u64> {
+    for i in 0..c.sounds.len() { if c.sounds[i].file == file { return .Some(i) } }
+    .None
+}
+
+/// The saved window size and position, in screen pixels.
+@derive(Copy, Eq)
+pub struct Geometry { w: i64, h: i64, placed: bool = false, x: i64 = 0, y: i64 = 0 }
+
+/// Reads `1080x860+455+74`, where X or Y may be negative (`+-1200+30`) on a second monitor.
+pub fn read_geometry(text: str) -> Option<Geometry> {
+    let nums: Vec<i64> = []
+    let b = bytes_of(text)
+    let i: u64 = 0
+    while i < b.len() {
+        let neg = false
+        while i < b.len() && (b[i] < 0x30 || b[i] > 0x39) {
+            if b[i] == 0x2D { neg = true }
+            i += 1
+        }
+        let v: i64 = 0
+        let any = false
+        while i < b.len() && b[i] >= 0x30 && b[i] <= 0x39 && v < 1_000_000 {
+            v = v * 10 + (b[i] - 0x30).to_i64()
+            any = true
+            i += 1
+        }
+        if any { nums.push(if neg { -v } else { v }) }
+    }
+    if nums.len() < 2 || !text.contains("x") { return .None }
+    let g = Geometry { w: nums[0], h: nums[1] }
+    if nums.len() >= 4 {
+        g.placed = true
+        g.x = nums[2]
+        g.y = nums[3]
+    }
+    .Some(g)
+}

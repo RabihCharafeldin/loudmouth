@@ -1,0 +1,88 @@
+/// File names: what the board shows, and what is safe to write.
+namespace loudmouth.app
+
+/// Where the last `.` of a file name is, unless it starts the name.
+fn dot_at(name: str) -> u64 {
+    let b = bytes_of(name)
+    let i = b.len()
+    while i > 1 {
+        i -= 1
+        if b[i] == 0x2E { return i }
+        if b[i] == 0x5C || b[i] == 0x2F { break }
+    }
+    b.len()
+}
+
+/// The part of a path after the last folder.
+pub fn file_name(path: str) -> str {
+    let b = bytes_of(path)
+    let i = b.len()
+    while i > 0 && b[i - 1] != 0x5C && b[i - 1] != 0x2F { i -= 1 }
+    text_of(b[i..])
+}
+
+/// The folder a path is in, without the final separator.
+pub fn folder_of(path: str) -> str {
+    let b = bytes_of(path)
+    let i = b.len()
+    while i > 0 && b[i - 1] != 0x5C && b[i - 1] != 0x2F { i -= 1 }
+    text_of(b[..(if i > 0 { i - 1 } else { 0 })])
+}
+
+/// The name shown on a pad: the file name without its extension.
+pub fn display_name(file: str) -> str { text_of(bytes_of(file)[..dot_at(file)]) }
+/// The extension including its dot, or "".
+pub fn extension(file: str) -> str { text_of(bytes_of(file)[dot_at(file)..]) }
+
+pub fn lower(s: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for c in s.chars() { push_char(mut out, std.text.lower_char(c)) }
+    text_of(out)
+}
+
+pub fn is_audio_file(path: str) -> bool {
+    let e = lower(extension(path))
+    for x in loudmouth.codec.AUDIO_EXTS { if e == ".$x" { return true } }
+    false
+}
+
+pub fn contains(text: str, part: str) -> bool { part.len() == 0 || text.contains(part) }
+
+fn forbidden(c: u32) -> bool { c < 32 || c == 0x3C || c == 0x3E || c == 0x3A || c == 0x22 || c == 0x2F || c == 0x5C || c == 0x7C || c == 0x3F || c == 0x2A }
+
+/// Does the name hold a character Windows doesn't allow in file names?
+pub fn has_forbidden(name: str) -> bool {
+    for c in name.chars() { if forbidden(c) { return true } }
+    false
+}
+
+/// A typed name made safe for a file name, at most 80 characters.
+pub fn clean_name(text: str) -> str {
+    let out: Vec<u8> = []
+    let n: u64 = 0
+    for c in text.trim().chars() {
+        if n >= 80 || forbidden(c) { continue }
+        push_char(mut out, c)
+        n += 1
+    }
+    // Windows drops dots and spaces at the end of a name
+    while out.len() > 0 && (out[out.len() - 1] == 0x20 || out[out.len() - 1] == 0x2E) { out.truncate(out.len() - 1) }
+    text_of(out).trim()
+}
+
+/// The number the audio engine knows a sound by (FNV-1a). Never one of its own two.
+pub fn sound_key(name: str) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for b in bytes_of(lower(name)) { h = (h ^ b.to_u64()).wrapping_mul(0x0100_0000_01b3) }
+    if h <= loudmouth.audio.BLIP { 2 } else { h }
+}
+
+/// Each pad's colour, picked from its name so it never changes (the CRC-32 the first version used).
+pub fn tile_color_index(name: str) -> u64 {
+    let crc: u32 = 0xFFFFFFFF
+    for b in bytes_of(lower(name)) {
+        crc = crc ^ b.to_u32()
+        for _ in 0..8u64 { crc = if (crc & 1) == 1 { (crc >> 1) ^ 0xEDB88320 } else { crc >> 1 } }
+    }
+    ((crc ^ 0xFFFFFFFF) % 10).to_u64()
+}

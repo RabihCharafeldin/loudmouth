@@ -1,0 +1,193 @@
+/// Every Windows function Loudmouth calls, and the structs they take.
+namespace loudmouth.win
+
+@derive(Copy, Eq) @repr(C) pub struct Rect { left: i32 = 0, top: i32 = 0, right: i32 = 0, bottom: i32 = 0 }
+@derive(Copy) @repr(C) pub struct Point { x: i32 = 0, y: i32 = 0 }
+@derive(Copy) @repr(C) pub struct Msg { hwnd: u64 = 0, message: u32 = 0, wparam: u64 = 0, lparam: i64 = 0, time: u32 = 0, x: i32 = 0, y: i32 = 0, private: u32 = 0 }
+@derive(Copy) @repr(C) pub struct WndClass {
+    size: u32 = 80, style: u32 = 0, proc: u64, cls_extra: i32 = 0, wnd_extra: i32 = 0, instance: u64, icon: u64 = 0, cursor: u64 = 0
+    background: u64 = 0, menu: u64 = 0, class_name: u64, icon_small: u64 = 0
+}
+@derive(Copy) @repr(C) pub struct PaintStruct { hdc: u64 = 0, erase: i32 = 0, rc: Rect = Rect {}, restore: i32 = 0, inc: i32 = 0, r0: u64 = 0, r1: u64 = 0, r2: u64 = 0, r3: u64 = 0 }
+@derive(Copy) @repr(C) pub struct BitmapInfo { size: u32 = 40, w: i32, h: i32, planes: u16 = 1, bits: u16 = 32, compression: u32 = 0, image: u32 = 0, xppm: i32 = 0, yppm: i32 = 0, used: u32 = 0, important: u32 = 0, colors: u32 = 0 }
+@derive(Copy) @repr(C) pub struct MonitorInfo { size: u32 = 40, monitor: Rect = Rect {}, work: Rect = Rect {}, flags: u32 = 0 }
+@derive(Copy) @repr(C) pub struct Placement { length: u32 = 44, flags: u32 = 0, show: u32 = 0, min: Point = Point {}, max: Point = Point {}, normal: Rect = Rect {} }
+@derive(Copy) @repr(C) pub struct TrackMouse { size: u32 = 24, flags: u32 = 2, hwnd: u64, hover: u32 = 0 }
+@derive(Copy) @repr(C) pub struct TextMetric { height: i32 = 0, ascent: i32 = 0, descent: i32 = 0, internal: i32 = 0, external: i32 = 0, r0: [i32; 10] = [0; 10] }
+@derive(Copy) @repr(C) pub struct ShellFileOp { hwnd: u64 = 0, func: u32, from: u64, to: u64 = 0, flags: u16, aborted: i32 = 0, mappings: u64 = 0, title: u64 = 0 }
+@derive(Copy) @repr(C) pub struct OpenFileName {
+    size: u32 = 152, owner: u64 = 0, instance: u64 = 0, filter: u64 = 0, custom: u64 = 0, max_custom: u32 = 0, filter_index: u32 = 1
+    file: u64 = 0, max_file: u32 = 0, file_title: u64 = 0, max_file_title: u32 = 0, initial_dir: u64 = 0, title: u64 = 0, flags: u32 = 0
+    file_offset: u16 = 0, file_ext: u16 = 0, def_ext: u64 = 0, cust_data: u64 = 0, hook: u64 = 0, template: u64 = 0, reserved: u64 = 0, reserved2: u32 = 0, flags_ex: u32 = 0
+}
+@derive(Copy) @repr(C) pub struct StartupInfo { cb: u32 = 104, r: [u64; 12] = [0; 12] }
+@derive(Copy) @repr(C) pub struct ProcessInfo { process: u64 = 0, thread: u64 = 0, pid: u32 = 0, tid: u32 = 0 }
+
+pub shareable extern service Win {
+    // windows and messages
+    fn create_window(ex: u32, @ptr class: [u16], @ptr title: [u16], style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, inst: u64, param: u64) -> u64 = "CreateWindowExW"
+    fn def_proc(h: u64, msg: u32, w: u64, l: i64) -> i64 = "DefWindowProcW"
+    fn register_class(c: WndClass) -> u16 = "RegisterClassExW"
+    fn module(name: u64) -> u64 = "GetModuleHandleW"
+    fn get_message(mut m: Msg, h: u64, lo: u32, hi: u32) -> i32 = "GetMessageW"
+    fn peek_message(mut m: Msg, h: u64, lo: u32, hi: u32, remove: u32) -> i32 = "PeekMessageW"
+    fn dispatch(m: Msg) -> i64 = "DispatchMessageW"
+    fn translate(m: Msg) -> i32 = "TranslateMessage"
+    fn post_thread(tid: u32, msg: u32, w: u64, l: i64) -> i32 = "PostThreadMessageW"
+    fn post(h: u64, msg: u32, w: u64, l: i64) -> i32 = "PostMessageW"
+    fn send(h: u64, msg: u32, w: u64, l: i64) -> i64 = "SendMessageW"
+    fn thread_id() -> u32 = "GetCurrentThreadId"
+    fn set_long(h: u64, i: i32, v: i64) -> i64 = "SetWindowLongPtrW"
+    fn get_long(h: u64, i: i32) -> i64 = "GetWindowLongPtrW"
+    fn show(h: u64, cmd: i32) -> i32 = "ShowWindow"
+    fn destroy(h: u64) -> i32 = "DestroyWindow"
+    fn quit(code: i32) = "PostQuitMessage"
+    fn wait_msgs(n: u32, handles: u64, all: i32, ms: u32, mask: u32) -> u32 = "MsgWaitForMultipleObjects"
+    fn begin_paint(h: u64, mut p: PaintStruct) -> u64 = "BeginPaint"
+    fn end_paint(h: u64, p: PaintStruct) -> i32 = "EndPaint"
+    fn client_rect(h: u64, mut r: Rect) -> i32 = "GetClientRect"
+    fn window_rect(h: u64, mut r: Rect) -> i32 = "GetWindowRect"
+    fn adjust_rect(mut r: Rect, style: u32, menu: i32, ex: u32, dpi: u32) -> i32 = "AdjustWindowRectExForDpi"
+    fn set_pos(h: u64, after: i64, x: i32, y: i32, w: i32, hh: i32, flags: u32) -> i32 = "SetWindowPos"
+    fn placement(h: u64, mut p: Placement) -> i32 = "GetWindowPlacement"
+    fn iconic(h: u64) -> i32 = "IsIconic"
+    fn zoomed(h: u64) -> i32 = "IsZoomed"
+    fn foreground() -> u64 = "GetForegroundWindow"
+    fn set_foreground(h: u64) -> i32 = "SetForegroundWindow"
+    fn find_window(@ptr class: [u16], title: u64) -> u64 = "FindWindowW"
+    fn cursor(inst: u64, id: u64) -> u64 = "LoadCursorW"
+    fn set_cursor(c: u64) -> u64 = "SetCursor"
+    fn icon(inst: u64, id: u64, kind: u32, w: i32, h: i32, flags: u32) -> u64 = "LoadImageW"
+    fn capture(h: u64) -> u64 = "SetCapture"
+    fn release_capture() -> i32 = "ReleaseCapture"
+    fn track_mouse(mut t: TrackMouse) -> i32 = "TrackMouseEvent"
+    fn screen_to_client(h: u64, mut p: Point) -> i32 = "ScreenToClient"
+    fn dpi_awareness(ctx: i64) -> i32 = "SetProcessDpiAwarenessContext"
+    fn window_dpi(h: u64) -> u32 = "GetDpiForWindow"
+    fn system_dpi() -> u32 = "GetDpiForSystem"
+    fn monitor_of(h: u64, flags: u32) -> u64 = "MonitorFromWindow"
+    fn monitor_info(m: u64, mut i: MonitorInfo) -> i32 = "GetMonitorInfoW"
+    fn monitor_at(r: Rect, flags: u32) -> u64 = "MonitorFromRect"
+    fn layered(h: u64, dst: u64, pos: u64, @ptr size: [i32], src: u64, @ptr origin: [i32], key: u32, @ptr blend: [u8], flags: u32) -> i32 = "UpdateLayeredWindow"
+    fn title_color(h: u64, attr: u32, @ptr v: [u32], size: u32) -> i32 = "DwmSetWindowAttribute"
+    // keyboard
+    fn hotkey_on(h: u64, id: i32, mods: u32, vk: u32) -> i32 = "RegisterHotKey"
+    fn hotkey_off(h: u64, id: i32) -> i32 = "UnregisterHotKey"
+    fn key_state(vk: i32) -> i16 = "GetAsyncKeyState"
+    fn key_text(l: i32, @ptr mut out: [u16], n: i32) -> i32 = "GetKeyNameTextW"
+    fn scan_code(vk: u32, kind: u32) -> u32 = "MapVirtualKeyW"
+    fn open_clipboard(h: u64) -> i32 = "OpenClipboard"
+    fn close_clipboard() -> i32 = "CloseClipboard"
+    fn clipboard(format: u32) -> u64 = "GetClipboardData"
+    // drawing
+    fn get_dc(h: u64) -> u64 = "GetDC"
+    fn release_dc(h: u64, dc: u64) -> i32 = "ReleaseDC"
+    fn set_dibits(dc: u64, x: i32, y: i32, w: u32, h: u32, sx: i32, sy: i32, start: u32, lines: u32, @ptr bits: [u32], info: BitmapInfo, usage: u32) -> i32 = "SetDIBitsToDevice"
+    fn compatible_dc(dc: u64) -> u64 = "CreateCompatibleDC"
+    fn dib_section(dc: u64, info: BitmapInfo, usage: u32, mut bits: u64, section: u64, offset: u32) -> u64 = "CreateDIBSection"
+    fn select(dc: u64, obj: u64) -> u64 = "SelectObject"
+    fn delete_object(obj: u64) -> i32 = "DeleteObject"
+    fn delete_dc(dc: u64) -> i32 = "DeleteDC"
+    fn font(h: i32, w: i32, esc: i32, orient: i32, weight: i32, italic: u32, under: u32, strike: u32, charset: u32, out: u32, clip: u32, quality: u32, pitch: u32, @ptr face: [u16]) -> u64 = "CreateFontW"
+    fn font_from_memory(@ptr data: [u8], n: u32, reserved: u64, mut count: u32) -> u64 = "AddFontMemResourceEx"
+    fn text_color(dc: u64, rgb: u32) -> u32 = "SetTextColor"
+    fn back_mode(dc: u64, mode: i32) -> i32 = "SetBkMode"
+    fn draw_text(dc: u64, @ptr s: [u16], n: i32, mut r: Rect, flags: u32) -> i32 = "DrawTextW"
+    fn metrics(dc: u64, mut t: TextMetric) -> i32 = "GetTextMetricsW"
+    fn flush() -> i32 = "GdiFlush"
+    // memory: reading and writing what a pointer leads to
+    fn addr16(@ptr xs: [u16], other: u64, n: u64) -> u64 = "memcpy"
+    fn addr32(@ptr xs: [u32], other: u64, n: u64) -> u64 = "memcpy"
+    fn addr64(@ptr xs: [u64], other: u64, n: u64) -> u64 = "memcpy"
+    fn peek64(mut out: u64, src: u64, n: u64) -> u64 = "memcpy"
+    fn peek16s(@ptr mut out: [u16], src: u64, n: u64) -> u64 = "memcpy"
+    fn peek32s(@ptr mut out: [u32], src: u64, n: u64) -> u64 = "memcpy"
+    fn peek_floats(@ptr mut out: [f32], src: u64, n: u64) -> u64 = "memcpy"
+    fn peek8s(@ptr mut out: [u8], src: u64, n: u64) -> u64 = "memcpy"
+    fn poke32s(dst: u64, @ptr xs: [i32], n: u64) -> u64 = "memcpy"
+    fn poke_pixels(dst: u64, @ptr xs: [u32], n: u64) -> u64 = "memcpy"
+    fn poke_floats(dst: u64, @ptr xs: [f32], n: u64) -> u64 = "memcpy"
+    fn poke16s(dst: u64, @ptr xs: [u16], n: u64) -> u64 = "memcpy"
+    fn wide_len(p: u64) -> i32 = "lstrlenW"
+    fn global_lock(h: u64) -> u64 = "GlobalLock"
+    fn global_unlock(h: u64) -> i32 = "GlobalUnlock"
+    fn global_alloc(flags: u32, n: u64) -> u64 = "GlobalAlloc"
+    fn global_free(h: u64) -> u64 = "GlobalFree"
+    // the program, time and events
+    fn command_line() -> u64 = "GetCommandLineW"
+    fn exe_path(module: u64, @ptr mut out: [u16], n: u32) -> u32 = "GetModuleFileNameW"
+    fn env(@ptr name: [u16], @ptr mut out: [u16], n: u32) -> u32 = "GetEnvironmentVariableW"
+    fn set_env(@ptr name: [u16], @ptr value: [u16]) -> i32 = "SetEnvironmentVariableW"
+    fn set_std(which: i32, h: u64) -> i32 = "SetStdHandle"
+    fn ticks() -> u64 = "GetTickCount64"
+    fn file_time(mut t: u64) = "GetSystemTimeAsFileTime"
+    fn sleep(ms: u32) = "Sleep"
+    fn last_error() -> u32 = "GetLastError"
+    fn mutex(attrs: u64, owner: i32, @ptr name: [u16]) -> u64 = "CreateMutexW"
+    fn event(attrs: u64, manual: i32, set: i32, name: u64) -> u64 = "CreateEventW"
+    fn set_event(h: u64) -> i32 = "SetEvent"
+    fn wait_any(n: u32, @ptr handles: [u64], all: i32, ms: u32) -> u32 = "WaitForMultipleObjects"
+    fn wait_one(h: u64, ms: u32) -> u32 = "WaitForSingleObject"
+    fn close(h: u64) -> i32 = "CloseHandle"
+    fn start_process(app: u64, @ptr mut cmd: [u16], pa: u64, ta: u64, inherit: i32, flags: u32, env: u64, dir: u64, si: StartupInfo, mut pi: ProcessInfo) -> i32 = "CreateProcessW"
+    fn exit_code(h: u64, mut code: u32) -> i32 = "GetExitCodeProcess"
+    fn exit(code: u32) = "ExitProcess"
+    fn pro_audio(@ptr task: [u16], mut index: u32) -> u64 = "AvSetMmThreadCharacteristicsW"
+    // files
+    fn open_file(@ptr path: [u16], access: u32, share: u32, sec: u64, how: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
+    fn read_file(h: u64, @ptr mut buf: [u8], n: u32, mut got: u32, overlapped: u64) -> i32 = "ReadFile"
+    fn write_file(h: u64, @ptr buf: [u8], n: u32, mut done: u32, overlapped: u64) -> i32 = "WriteFile"
+    fn file_size(h: u64, mut n: i64) -> i32 = "GetFileSizeEx"
+    fn find_first(@ptr pattern: [u16], @ptr mut data: [u16]) -> u64 = "FindFirstFileW"
+    fn find_next(h: u64, @ptr mut data: [u16]) -> i32 = "FindNextFileW"
+    fn find_close(h: u64) -> i32 = "FindClose"
+    fn attributes(@ptr path: [u16]) -> u32 = "GetFileAttributesW"
+    fn attributes_ex(@ptr path: [u16], level: u32, @ptr mut data: [u32]) -> i32 = "GetFileAttributesExW"
+    fn make_dir(@ptr path: [u16], sec: u64) -> i32 = "CreateDirectoryW"
+    fn move_file(@ptr from: [u16], @ptr to: [u16], flags: u32) -> i32 = "MoveFileExW"
+    fn copy_file(@ptr from: [u16], @ptr to: [u16], fail_if_exists: i32) -> i32 = "CopyFileW"
+    fn delete_file(@ptr path: [u16]) -> i32 = "DeleteFileW"
+    // the shell
+    fn shell_open(h: u64, verb: u64, @ptr file: [u16], params: u64, dir: u64, show: i32) -> u64 = "ShellExecuteW"
+    fn file_op(mut op: ShellFileOp) -> i32 = "SHFileOperationW"
+    fn known_folder(h: u64, id: i32, token: u64, flags: u32, @ptr mut out: [u16]) -> i32 = "SHGetFolderPathW"
+    fn app_id(@ptr id: [u16]) -> i32 = "SetCurrentProcessExplicitAppUserModelID"
+    fn accept_drops(h: u64, on: i32) = "DragAcceptFiles"
+    fn dropped(drop: u64, i: u32, @ptr mut out: [u16], n: u32) -> u32 = "DragQueryFileW"
+    fn drop_done(drop: u64) = "DragFinish"
+    fn open_dialog(mut o: OpenFileName) -> i32 = "GetOpenFileNameW"
+    fn reg_open(root: i64, @ptr path: [u16], opts: u32, access: u32, mut key: u64) -> i32 = "RegOpenKeyExW"
+    fn reg_query(key: u64, @ptr name: [u16], reserved: u64, kind: u64, data: u64, size: u64) -> i32 = "RegQueryValueExW"
+    fn reg_set(key: u64, @ptr name: [u16], reserved: u32, kind: u32, @ptr data: [u16], bytes: u32) -> i32 = "RegSetValueExW"
+    fn reg_delete(key: u64, @ptr name: [u16]) -> i32 = "RegDeleteValueW"
+    fn reg_close(key: u64) -> i32 = "RegCloseKey"
+    // COM
+    fn com_init(reserved: u64, kind: u32) -> i32 = "CoInitializeEx"
+    fn com_done() = "CoUninitialize"
+    fn com_create(@ptr clsid: [u32], outer: u64, ctx: u32, @ptr iid: [u32], mut out: u64) -> i32 = "CoCreateInstance"
+    fn com_free(p: u64) = "CoTaskMemFree"
+    @c_symbol("lm_wndproc") fn wndproc_ptr() -> std.ffi.CFn<u64>
+}
+
+/// Calls through a COM object's table of methods. Every argument is one 64-bit slot, as in the
+/// Windows calling convention.
+pub shareable extern service Com {
+    @indirect fn call0(fp: u64, this: u64) -> i32
+    @indirect fn call1(fp: u64, this: u64, a: u64) -> i32
+    @indirect fn call2(fp: u64, this: u64, a: u64, b: u64) -> i32
+    @indirect fn call3(fp: u64, this: u64, a: u64, b: u64, c: u64) -> i32
+    @indirect fn call5(fp: u64, this: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> i32
+    @indirect fn out0(fp: u64, this: u64, mut out: u64) -> i32
+    @indirect fn out1(fp: u64, this: u64, a: u64, mut out: u64) -> i32
+    @indirect fn out2(fp: u64, this: u64, a: u64, b: u64, mut out: u64) -> i32
+    @indirect fn query(fp: u64, this: u64, @ptr iid: [u32], mut out: u64) -> i32
+    @indirect fn activate(fp: u64, this: u64, @ptr iid: [u32], ctx: u64, params: u64, mut out: u64) -> i32
+    @indirect fn initialize(fp: u64, this: u64, mode: u64, flags: u64, buffer: i64, period: i64, format: u64, session: u64) -> i32
+    @indirect fn out32(fp: u64, this: u64, mut out: u32) -> i32
+    @indirect fn capture_buffer(fp: u64, this: u64, mut data: u64, mut frames: u32, mut flags: u32, position: u64, qpc: u64) -> i32
+    @indirect fn text1(fp: u64, this: u64, @ptr s: [u16]) -> i32
+    @indirect fn text2(fp: u64, this: u64, @ptr s: [u16], a: u64) -> i32
+    @indirect fn get_text(fp: u64, this: u64, @ptr mut out: [u16], n: u64, a: u64, b: u64) -> i32
+    @indirect fn get_property(fp: u64, this: u64, @ptr key: [u32], @ptr mut value: [u64]) -> i32
+    @indirect fn set_property(fp: u64, this: u64, @ptr key: [u32], @ptr value: [u64]) -> i32
+}

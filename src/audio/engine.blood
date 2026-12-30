@@ -1,0 +1,422 @@
+/// The audio thread. It owns the three audio devices and everything that sounds:
+///
+/// * your microphone, through the voice changer,
+/// * the virtual mic, usually VB-Audio's "CABLE Input", which gets your voice and the sounds,
+/// * your headphones, which get the sounds (and your own voice, if you want to hear it).
+///
+/// The rest of the app talks to it through a `Hub`.
+namespace loudmouth.audio
+
+const IID_AUDIO_CLIENT: [u32; 4] = [0x1CB9AD4C, 0x4C32DBFA, 0xF5C278B1, 0xB203A768]
+const IID_RENDER: [u32; 4] = [0xF294ACFC, 0x44833146, 0xDCADBFA7, 0xE260C2A7]
+const IID_CAPTURE: [u32; 4] = [0xC8ADBD64, 0x48A0E71E, 0x5C18DEA4, 0x17D35C39]
+
+/// What the rest of the app asks of the audio thread.
+pub enum Command {
+    /// A decoded sound for the board.
+    Load { key: u64, data: Vec<i16>, level: f32 }
+    Drop { key: u64 }
+    /// Plays a board sound everywhere.
+    Play { key: u64, gain: f32 }
+    /// Plays something in the headphones only.
+    Preview { key: u64, data: Vec<i16>, gain: f32 }
+    Gain { key: u64, gain: f32 }
+    Stop { key: u64 }
+    StopAll
+    /// Opens these devices (ids; an empty one is left out), closing what was open.
+    Open { mic: str, out: str, mon: str }
+    Close
+    Quit
+}
+
+/// What the audio thread reports.
+pub enum Report {
+    /// The devices were opened: which work, and a message for each that doesn't.
+    Opened { mic: bool, out: bool, mon: bool, problems: Vec<str>, format: str }
+    /// A device stopped working.
+    Lost { why: str }
+}
+
+@derive(Copy)
+struct VoiceWanted { on: bool, params: loudmouth.voice.Params }
+
+/// The settings the audio thread reads as it goes, shared with the rest of the app.
+pub struct Hub {
+    mic_gain: std.sync.Atomic<u32>, sfx_gain: std.sync.Atomic<u32>, mon_gain: std.sync.Atomic<u32>
+    mic_on: std.sync.Atomic<bool>, mon_on: std.sync.Atomic<bool>, hear: std.sync.Atomic<bool>
+    voice_changed: std.sync.Atomic<bool>
+    /// The loudest mic sample since somebody last looked.
+    peak: std.sync.Atomic<u32>
+    /// How many mic frames have come in, and how many of them Windows marked as silent.
+    heard: std.sync.Atomic<u64>, hushed: std.sync.Atomic<u64>
+    /// How far the editor's preview is, plus one; 0 when it isn't playing.
+    preview: std.sync.Atomic<u64>
+    /// Wakes the audio thread.
+    wake: u64
+    /// The app's thread, told when there is a report.
+    app: u32
+}
+
+/// What passes between the audio thread and the rest of the app, behind one lock.
+pub struct Mail {
+    commands: Vec<Command> = []
+    reports: Vec<Report> = []
+    /// The board sounds playing.
+    playing: Vec<Playing> = []
+    voice: VoiceWanted = VoiceWanted { on: false, params: loudmouth.voice.Params {} }
+}
+
+pub fn Hub.new(wake: u64, app: u32) -> Hub {
+    let one = (1.0f32).to_bits()
+    Hub {
+        mic_gain: std.sync.Atomic.new<u32>(one), sfx_gain: std.sync.Atomic.new<u32>(one), mon_gain: std.sync.Atomic.new<u32>(one)
+        mic_on: std.sync.Atomic.new<bool>(true), mon_on: std.sync.Atomic.new<bool>(true), hear: std.sync.Atomic.new<bool>(false)
+        voice_changed: std.sync.Atomic.new<bool>(false), peak: std.sync.Atomic.new<u32>(0), heard: std.sync.Atomic.new<u64>(0), hushed: std.sync.Atomic.new<u64>(0), preview: std.sync.Atomic.new<u64>(0), wake, app
+    }
+}
+
+/// Hands the audio thread something to do.
+pub fn Hub.ask(h: Hub, mail: std.sync.Mutex<Mail>, move c: Command) needs { loudmouth.win.Win } {
+    mail.with { mut m => m.commands.push(move c) }
+    let _ = loudmouth.win.Win.set_event(h.wake)
+}
+
+pub fn Hub.set_voice(h: Hub, mail: std.sync.Mutex<Mail>, on: bool, params: loudmouth.voice.Params) {
+    mail.with { mut m => m.voice = VoiceWanted { on, params } }
+    h.voice_changed.store(true, .Release)
+}
+
+fn Hub.report(h: Hub, mail: std.sync.Mutex<Mail>, move r: Report) needs { loudmouth.win.Win } {
+    mail.with { mut m => m.reports.push(move r) }
+    let _ = loudmouth.win.Win.post_thread(h.app, loudmouth.win.NEWS, 0, 0)
+}
+
+/// Takes what the audio thread has reported since last time.
+pub fn take_reports(mail: std.sync.Mutex<Mail>) -> Vec<Report> {
+    mail.with { mut m =>
+        let taken: Vec<Report> = []
+        std.mem.swap(mut m.reports, mut taken)
+        taken
+    }
+}
+
+fn gain(a: std.sync.Atomic<u32>) -> f32 { std.f32.from_bits(a.load(.Relaxed)) }
+
+@derive(Copy, Eq)
+enum Role { Mic, Cable, Ears }
+
+/// One open device.
+@derive(Copy)
+struct Stream {
+    role: Role
+    client: u64 = 0
+    /// The part of the device that hands over or takes audio.
+    service: u64 = 0
+    /// Windows signals this when it's time for the next block.
+    event: u64 = 0
+    /// How many frames fit in the device's buffer (outputs).
+    size: u32 = 0
+    channels: u64 = 2, rate: u64 = 48000
+    /// The samples are 16-bit instead of floats (microphones).
+    short: bool = false
+}
+
+const NOTHING: Stream = Stream { role: .Mic }
+
+fn Stream.close(s: Stream) needs { loudmouth.win.Win, loudmouth.win.Com, std.Unsafe } {
+    if s.client != 0 { let _ = loudmouth.win.Com.call0(loudmouth.win.method(s.client, 11), s.client) }
+    loudmouth.win.release(s.service)
+    loudmouth.win.release(s.client)
+    if s.event != 0 { let _ = loudmouth.win.Win.close(s.event) }
+}
+
+/// What an audio error number means, for people.
+fn explain(hr: i32) -> str {
+    match hr.to_u32() {
+        0x88890004 => "it was unplugged or switched off"
+        0x8889000A => "another program is using it all by itself"
+        0x88890008 => "it doesn't support this kind of sound"
+        0x80070005 => "Windows doesn't allow it: check the microphone privacy settings"
+        0x80070490 => "it isn't there any more"
+        0x88890010 => "the Windows audio service isn't running"
+        _ => loudmouth.win.hex(hr)
+    }
+}
+
+/// Opens and starts a device. On failure the stream has no `client` and the text says why.
+fn open_stream(all: u64, id: str, role: Role) -> (Stream, str) needs { loudmouth.win.Win, loudmouth.win.Com, std.Unsafe } {
+    let s = Stream { role }
+    let device: u64 = 0
+    let name = loudmouth.win.wide(id)
+    let hr = loudmouth.win.Com.out1(loudmouth.win.method(all, 5), all, loudmouth.win.Win.addr16(name, 0, 0), mut device)
+    loudmouth.win.keep(name)
+    if hr < 0 { return (s, explain(hr)) }
+    hr = loudmouth.win.Com.activate(loudmouth.win.method(device, 3), device, IID_AUDIO_CLIENT, 23, 0, mut s.client)
+    loudmouth.win.release(device)
+    if hr < 0 { return (Stream { role }, explain(hr)) }
+    // outputs take 48 kHz stereo floats, which Windows converts to whatever the device uses; the
+    // microphone is read in its own format
+    let own: Vec<u16> = [3, 2, 0xBB80, 0, 0xDC00, 0x0005, 8, 32, 0, 0]
+    let format = loudmouth.win.Win.addr16(own, 0, 0)
+    let theirs: u64 = 0
+    let flags: u64 = 0x0004_0000
+    if role == Role.Mic {
+        hr = loudmouth.win.Com.out0(loudmouth.win.method(s.client, 8), s.client, mut theirs)
+        if hr >= 0 {
+            let f: Vec<u16> = Vec.filled(20, 0)
+            let _ = loudmouth.win.Win.peek16s(mut f, theirs, 18)
+            let kind = f[0]
+            if kind == 0xFFFE {
+                let _ = loudmouth.win.Win.peek16s(mut f, theirs, 40)
+                kind = f[12]
+            }
+            s.channels = f[1].to_u64()
+            s.rate = f[2].to_u64() | (f[3].to_u64() << 16)
+            s.short = kind == 1 && f[7] == 16
+            if s.channels == 0 || s.rate == 0 || !(s.short || (kind == 3 && f[7] == 32)) { hr = 0x88890008u32.to_i32() }
+            format = theirs
+        }
+    } else { flags = 0x8804_0000 }
+    if hr >= 0 { hr = loudmouth.win.Com.initialize(loudmouth.win.method(s.client, 3), s.client, 0, flags, 300_000, 0, format, 0) }
+    loudmouth.win.keep(own)
+    if theirs != 0 { loudmouth.win.Win.com_free(theirs) }
+    if hr >= 0 {
+        s.event = loudmouth.win.Win.event(0, 0, 0, 0)
+        hr = loudmouth.win.Com.call1(loudmouth.win.method(s.client, 13), s.client, s.event)
+    }
+    if hr >= 0 { hr = loudmouth.win.Com.out32(loudmouth.win.method(s.client, 4), s.client, mut s.size) }
+    if hr >= 0 { hr = loudmouth.win.Com.query(loudmouth.win.method(s.client, 14), s.client, if role == Role.Mic { IID_CAPTURE } else { IID_RENDER }, mut s.service) }
+    if hr >= 0 && role != Role.Mic {
+        // start with silence, so the first block is never late
+        let data: u64 = 0
+        hr = loudmouth.win.Com.out1(loudmouth.win.method(s.service, 3), s.service, s.size.to_u64(), mut data)
+        if hr >= 0 { hr = loudmouth.win.Com.call2(loudmouth.win.method(s.service, 4), s.service, s.size.to_u64(), 2) }
+    }
+    if hr >= 0 { hr = loudmouth.win.Com.call0(loudmouth.win.method(s.client, 10), s.client) }
+    if hr < 0 {
+        s.close()
+        return (Stream { role }, explain(hr))
+    }
+    (s, "")
+}
+
+/// Everything the audio thread owns.
+struct Engine {
+    bank: Bank = Bank {}
+    /// The sounds on their way to the virtual mic, and to the headphones.
+    out: Mixer = Mixer {}, ears: Mixer = Mixer {}
+    out_limit: Limiter, ears_limit: Limiter
+    feed: MicFeed
+    game_tap: MicTap, ears_tap: MicTap
+    streams: [Stream; 3] = [Stream { role: .Mic }, Stream { role: .Cable }, Stream { role: .Ears }]
+    mix: Vec<f32> = [], raw: Vec<f32> = [], shorts: Vec<u16> = []
+    now: Vec<Playing> = []
+}
+
+fn Engine.new() -> Engine {
+    Engine { out_limit: Limiter.new(-1.0, 0.08), ears_limit: Limiter.new(-1.0, 0.08), feed: MicFeed.new(SR), game_tap: MicTap.new(), ears_tap: MicTap.new() }
+}
+
+fn Engine.close(mut e: Engine) needs { loudmouth.win.Win, loudmouth.win.Com, std.Unsafe } {
+    for i in 0..3u64 {
+        if e.streams[i].client != 0 { e.streams[i].close() }
+        e.streams[i] = Stream { role: e.streams[i].role }
+    }
+    e.out.stop_all()
+    e.ears.stop_all()
+}
+
+fn Engine.open(mut e: Engine, hub: Hub, mail: std.sync.Mutex<Mail>, mic: str, out: str, mon: str) needs { loudmouth.win.Win, loudmouth.win.Com, std.Unsafe } {
+    e.close()
+    let problems: Vec<str> = []
+    let all = device_list()
+    if all == 0 { problems.push("Windows' audio service isn't running.") } else {
+        if out.len() > 0 {
+            let (s, why) = open_stream(all, out, .Cable)
+            if s.client != 0 { e.streams[1] = s } else { problems.push("Couldn't open the virtual mic ($why).") }
+        }
+        // the microphone is no use without somewhere to send it
+        if mic.len() > 0 && e.streams[1].client != 0 {
+            let (s, why) = open_stream(all, mic, .Mic)
+            if s.client != 0 {
+                e.streams[0] = s
+                e.feed = MicFeed.new(s.rate)
+                e.game_tap = MicTap.new()
+                e.ears_tap = MicTap.new()
+                let v = mail.with { mut m => m.voice }
+                e.feed.voice.set(v.on, v.params)
+            } else { problems.push("Couldn't open your microphone ($why).") }
+        }
+        if mon.len() > 0 {
+            let (s, why) = open_stream(all, mon, .Ears)
+            if s.client != 0 { e.streams[2] = s } else { problems.push("Couldn't open your headphones ($why).") }
+        }
+        loudmouth.win.release(all)
+    }
+    hub.report(mail, .Opened { mic: e.streams[0].client != 0, out: e.streams[1].client != 0, mon: e.streams[2].client != 0, problems, format: "${e.streams[0].rate} Hz, ${e.streams[0].channels} channel(s), ${if e.streams[0].short { "16-bit" } else { "float" }}" })
+}
+
+fn Engine.obey(mut e: Engine, hub: Hub, mail: std.sync.Mutex<Mail>, move c: Command) -> bool needs { loudmouth.win.Win, loudmouth.win.Com, std.Unsafe } {
+    match move c {
+        .Load { key, data, level } => e.bank.put(key, move data, level)
+        .Drop { key } => {
+            e.out.stop(key)
+            e.ears.stop(key)
+            e.bank.drop(key)
+        }
+        .Play { key, gain } => {
+            if e.streams[1].client != 0 { e.out.play(key, gain) }
+            if e.streams[2].client != 0 { e.ears.play(key, gain) }
+        }
+        .Preview { key, data, gain } => {
+            e.ears.stop(key)
+            e.bank.put(key, move data, 1.0)
+            if e.streams[2].client != 0 { e.ears.play(key, gain) }
+        }
+        .Gain { key, gain } => {
+            e.out.set_gain(key, gain)
+            e.ears.set_gain(key, gain)
+        }
+        .Stop { key } => {
+            e.out.stop(key)
+            e.ears.stop(key)
+        }
+        .StopAll => {
+            e.out.stop_all()
+            e.ears.stop_all()
+        }
+        .Open { mic, out, mon } => e.open(hub, mail, mic, out, mon)
+        .Close => e.close()
+        .Quit => return false
+    }
+    true
+}
+
+/// Takes what the microphone has recorded. Answers an error number, or 0.
+fn Engine.listen(mut e: Engine, hub: Hub) -> i32 needs { loudmouth.win.Win, loudmouth.win.Com, std.Unsafe } {
+    let s = e.streams[0]
+    loop {
+        let waiting: u32 = 0
+        let hr = loudmouth.win.Com.out32(loudmouth.win.method(s.service, 5), s.service, mut waiting)
+        if hr < 0 { return hr }
+        if waiting == 0 { return 0 }
+        let data: u64 = 0
+        let frames: u32 = 0
+        let flags: u32 = 0
+        hr = loudmouth.win.Com.capture_buffer(loudmouth.win.method(s.service, 3), s.service, mut data, mut frames, mut flags, 0, 0)
+        if hr < 0 { return hr }
+        let n = frames.to_u64() * s.channels
+        hub.heard.store(hub.heard.load(.Relaxed) + frames.to_u64(), .Relaxed)
+        if (flags & 2) != 0 || data == 0 { hub.hushed.store(hub.hushed.load(.Relaxed) + frames.to_u64(), .Relaxed) }
+        while e.raw.len() < n { e.raw.push(0.0) }
+        if (flags & 2) != 0 || data == 0 { for i in 0..n { e.raw[i] = 0.0 } } else if s.short {
+            while e.shorts.len() < n { e.shorts.push(0) }
+            let _ = loudmouth.win.Win.peek16s(mut e.shorts, data, n * 2)
+            for i in 0..n {
+                let v = e.shorts[i].to_i32()
+                e.raw[i] = (if v >= 32768 { v - 65536 } else { v }).to_f32() / 32768.0
+            }
+        } else { let _ = loudmouth.win.Win.peek_floats(mut e.raw, data, n * 4) }
+        hr = loudmouth.win.Com.call1(loudmouth.win.method(s.service, 4), s.service, frames.to_u64())
+        if hr < 0 { return hr }
+        let share = 1.0 / s.channels.to_f32()
+        for f in 0..frames.to_u64() {
+            let x: f32 = 0.0
+            for c in 0..s.channels { x += e.raw[f * s.channels + c] }
+            e.feed.push(x * share, mut e.game_tap.queue, mut e.ears_tap.queue)
+        }
+    }
+}
+
+/// Works out the next block for the virtual mic or the headphones, in `mix`.
+fn Engine.fill(mut e: Engine, hub: Hub, role: Role, frames: u64) {
+    while e.mix.len() < frames * 2 { e.mix.push(0.0) }
+    e.mix.truncate(frames * 2)
+    for x in mut e.mix { x = 0.0 }
+    let mic_open = e.streams[0].client != 0
+    let mic_on = hub.mic_on.load(.Relaxed)
+    if role == Role.Cable {
+        if mic_open { e.game_tap.read_into(mut e.mix, if mic_on { gain(hub.mic_gain) } else { 0.0 }) }
+        e.out.mix(e.bank, mut e.mix, gain(hub.sfx_gain), 0.0)
+        e.out_limit.process(mut e.mix)
+    } else {
+        // your own voice as the others hear it; read even when off, to keep it fresh
+        if mic_open { e.ears_tap.read_into(mut e.mix, if mic_on && hub.hear.load(.Relaxed) { gain(hub.mic_gain) } else { 0.0 }) }
+        // previews play even when "You hear" is off
+        e.ears.mix(e.bank, mut e.mix, if hub.mon_on.load(.Relaxed) { gain(hub.mon_gain) } else { 0.0 }, 1.0)
+        e.ears_limit.process(mut e.mix)
+    }
+    for x in mut e.mix { x = std.f32.clamp(x, -1.0, 1.0) }
+}
+
+/// Gives an output its next block. Answers an error number, or 0.
+fn Engine.speak(mut e: Engine, hub: Hub, i: u64) -> i32 needs { loudmouth.win.Win, loudmouth.win.Com, std.Unsafe } {
+    let s = e.streams[i]
+    let padding: u32 = 0
+    let hr = loudmouth.win.Com.out32(loudmouth.win.method(s.client, 6), s.client, mut padding)
+    if hr < 0 { return hr }
+    let frames = (s.size - std.num.min(padding, s.size)).to_u64()
+    if frames == 0 { return 0 }
+    let data: u64 = 0
+    hr = loudmouth.win.Com.out1(loudmouth.win.method(s.service, 3), s.service, frames, mut data)
+    if hr < 0 { return hr }
+    e.fill(hub, s.role, frames)
+    let _ = loudmouth.win.Win.poke_floats(data, e.mix, frames * 8)
+    loudmouth.win.Com.call2(loudmouth.win.method(s.service, 4), s.service, frames, 0)
+}
+
+const WHERE: [str; 3] = ["your microphone", "the virtual mic", "your headphones"]
+
+/// Runs until told to quit.
+pub fn audio_thread(hub: Hub, mail: std.sync.Mutex<Mail>) needs { loudmouth.win.Win, loudmouth.win.Com, std.Unsafe } {
+    let _ = loudmouth.win.Win.com_init(0, 0)
+    // the same priority Windows gives to music software, so a busy game doesn't cut the sound
+    let index: u32 = 0
+    let _ = loudmouth.win.Win.pro_audio(loudmouth.win.wide("Pro Audio"), mut index)
+    let e = Engine.new()
+    let running = true
+    while running {
+        let handles: Vec<u64> = [hub.wake]
+        for i in 0..3u64 { if e.streams[i].client != 0 { handles.push(e.streams[i].event) } }
+        let hit = loudmouth.win.Win.wait_any(handles.len().to_u32(), handles, 0, 250)
+        let first = if hit < handles.len().to_u32() { handles[hit.to_u64()] } else { 0 }
+
+        let todo = mail.with { mut m =>
+            let taken: Vec<Command> = []
+            std.mem.swap(mut m.commands, mut taken)
+            taken
+        }
+        for c in move todo { if !e.obey(hub, mail, move c) { running = false } }
+        if hub.voice_changed.swap(false, .AcqRel) {
+            let v = mail.with { mut m => m.voice }
+            e.feed.voice.set(v.on, v.params)
+        }
+        // the microphone first, so what it heard goes out in this same round
+        for i in 0..3u64 {
+            let s = e.streams[i]
+            if s.client == 0 { continue }
+            if s.event != first && loudmouth.win.Win.wait_one(s.event, 0) != 0 { if hit != 258 { continue } }
+            let hr = if i == 0 { e.listen(hub) } else { e.speak(hub, i) }
+            if hr < 0 {
+                s.close()
+                e.streams[i] = Stream { role: s.role }
+                hub.report(mail, .Lost { why: "Audio problem on ${WHERE[i]}: ${explain(hr)}." })
+            }
+        }
+        if e.feed.peak > 0.0 {
+            if e.feed.peak > gain(hub.peak) { hub.peak.store(e.feed.peak.to_bits(), .Relaxed) }
+            e.feed.peak = 0.0
+        }
+        // tell the screen what is playing
+        if e.streams[1].client != 0 { e.out.status(e.bank, mut e.now) } else { e.ears.status(e.bank, mut e.now) }
+        mail.with { mut m =>
+            m.playing.clear()
+            for p in e.now { if p.key > BLIP { m.playing.push(p) } }
+        }
+        let at: u64 = 0
+        for v in e.ears.voices { if v.key == PREVIEW { at = v.pos + 1 } }
+        hub.preview.store(at, .Relaxed)
+    }
+    e.close()
+    loudmouth.win.Win.com_done()
+}

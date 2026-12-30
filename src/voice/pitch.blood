@@ -1,0 +1,345 @@
+/// Pitch and "size" as two separate things.
+///
+/// A voice has a pitch (how fast the vocal cords buzz) and formants (the resonances of the throat
+/// and mouth, which say how big the speaker is). Speeding audio up moves both together, which is
+/// the chipmunk sound. Here they are moved apart:
+///
+/// * `PitchTracker` listens to the mic and works out the length of one cycle of the voice.
+/// * `Grains` cuts the voice into overlapping two-cycle grains and lays them down again closer
+///   together or further apart (the pitch), each one played faster or slower (the formants). This
+///   is the classic pitch-synchronous overlap-add method.
+/// * `Tuner` decides what pitch should come out: shifted, flattened to a monotone, snapped to
+///   the notes of a scale (the "auto-tune" sound), wandering, or cracking like a teenager's.
+namespace loudmouth.voice
+
+/// The tracker listens at a quarter of the sample rate: plenty for a voice's pitch.
+const DEC: u64 = 4
+/// Decimated samples analysed at a time (33 ms at 48 kHz) and between analyses (8 ms).
+const PITCH_WINDOW: u64 = 400
+const PITCH_HOP: u64 = 96
+/// The pitch range looked for, in Hz.
+const LOWEST: f32 = 62.0
+const HIGHEST: f32 = 520.0
+
+/// Works out the pitch of a voice with the normalised square difference function (McLeod's
+/// "smarter way to find pitch"): robust against the octave mistakes plain autocorrelation makes.
+pub struct PitchTracker {
+    highpass: Biquad
+    low1: Biquad
+    low2: Biquad
+    phase: u64 = 0
+    ring: Vec<f32>
+    pos: u64 = 0
+    since: u64 = 0
+    frame: Vec<f32>
+    nsdf: Vec<f32>
+    min_lag: u64
+    max_lag: u64
+    /// Samples in one cycle of the voice right now, or 0 when there is no clear pitch
+    /// (silence, breath, "s" and "f" sounds).
+    period: f32 = 0.0
+}
+
+pub fn PitchTracker.new(sr: f32) -> PitchTracker {
+    let dsr = sr / DEC.to_f32()
+    let max_lag = std.num.min((dsr / LOWEST).to_u64(), PITCH_WINDOW / 2)
+    PitchTracker {
+        highpass: Biquad.highpass(sr, 55.0, 0.707)
+        low1: Biquad.lowpass(sr, 1100.0, 0.54)
+        low2: Biquad.lowpass(sr, 1100.0, 1.31)
+        ring: Vec.filled(PITCH_WINDOW, 0.0)
+        frame: Vec.filled(PITCH_WINDOW, 0.0)
+        nsdf: Vec.filled(max_lag + 2, 0.0)
+        min_lag: std.num.max((dsr / HIGHEST).to_u64(), 4)
+        max_lag
+    }
+}
+
+pub fn PitchTracker.feed(mut t: PitchTracker, x: f32) {
+    let y = t.low2.process(t.low1.process(t.highpass.process(x)))
+    t.phase += 1
+    if t.phase < DEC { return }
+    t.phase = 0
+    t.ring[t.pos] = y
+    t.pos = (t.pos + 1) % PITCH_WINDOW
+    t.since += 1
+    if t.since >= PITCH_HOP {
+        t.since = 0
+        t.analyse()
+    }
+}
+
+fn PitchTracker.is_peak(t: PitchTracker, lag: u64) -> bool {
+    t.nsdf[lag] > t.nsdf[lag - 1] && t.nsdf[lag] >= t.nsdf[lag + 1]
+}
+
+fn PitchTracker.analyse(mut t: PitchTracker) {
+    let energy: f32 = 0.0
+    for i in 0..PITCH_WINDOW {
+        let s = t.ring[(t.pos + i) % PITCH_WINDOW]
+        t.frame[i] = s
+        energy += s * s
+    }
+    if energy / PITCH_WINDOW.to_f32() < 0.00000004 {
+        t.period = 0.0
+        return
+    }
+    for lag in (t.min_lag - 1)..(t.max_lag + 2) {
+        let acf: f32 = 0.0
+        let m: f32 = 0.000000000001
+        let x: [f32] = t.frame
+        for i in 0..(PITCH_WINDOW - lag) {
+            let a = x[i]
+            let b = x[i + lag]
+            acf += a * b
+            m += a * a + b * b
+        }
+        t.nsdf[lag] = 2.0 * acf / m
+    }
+    let best: f32 = 0.0
+    for lag in t.min_lag..(t.max_lag + 1) {
+        if t.is_peak(lag) { best = std.f32.max(best, t.nsdf[lag]) }
+    }
+    // the first peak nearly as tall as the tallest is the true period; later ones are multiples
+    let pick: u64 = 0
+    for lag in t.min_lag..(t.max_lag + 1) {
+        if pick == 0 && t.is_peak(lag) && t.nsdf[lag] >= 0.9 * best { pick = lag }
+    }
+    // stick with the pitch we were following if it is still about as good (no octave hops)
+    if pick != 0 && t.period > 0.0 {
+        let prev = t.period / DEC.to_f32()
+        let near: u64 = 0
+        for lag in t.min_lag..(t.max_lag + 1) {
+            if t.is_peak(lag) && std.f32.abs(lag.to_f32() / prev - 1.0) < 0.15
+                && (near == 0 || t.nsdf[lag] >= t.nsdf[near]) { near = lag }
+        }
+        if near != 0 && t.nsdf[near] >= 0.85 * t.nsdf[pick] { pick = near }
+    }
+    let needed: f32 = if t.period > 0.0 { 0.45 } else { 0.6 }
+    if pick == 0 || t.nsdf[pick] < needed {
+        t.period = 0.0
+        return
+    }
+    // a parabola through the peak and its neighbours finds the top between samples
+    let a = t.nsdf[pick - 1]
+    let b = t.nsdf[pick]
+    let c = t.nsdf[pick + 1]
+    let denom = a - 2.0 * b + c
+    let offset: f32 = if std.f32.abs(denom) > 0.000000001 { std.f32.clamp(0.5 * (a - c) / denom, -0.5, 0.5) } else { 0.0 }
+    let period = (pick.to_f32() + offset) * DEC.to_f32()
+    let steady = t.period > 0.0 && std.f32.abs(period / t.period - 1.0) < 0.12
+    t.period = if steady { mid(t.period, period) } else { period }
+}
+
+pub fn PitchTracker.clear(mut t: PitchTracker) {
+    zero(mut t.ring)
+    t.since = 0
+    t.period = 0.0
+    t.highpass.clear()
+    t.low1.clear()
+    t.low2.clear()
+}
+
+const HANN_SIZE: u64 = 2048
+/// Grains are laid into this ring; it must hold the longest grain.
+const GRAIN_OUT: u64 = 8192
+/// The grain length used when the voice has no pitch.
+const NOISE_PERIOD: f32 = 256.0
+
+/// Moves pitch and formants separately (see the module notes).
+pub struct Grains {
+    line: DelayLine
+    /// Samples pushed so far.
+    written: f64 = 0.0
+    /// Where in the input the last grain was centred.
+    mark: f64 = 0.0
+    out: Vec<f32>
+    out_pos: u64 = 0
+    until: f32 = 0.0
+    hann: Vec<f32>
+    rng: Noise
+}
+
+pub fn Grains.new() -> Grains {
+    let hann: Vec<f32> = []
+    for i in 0..(HANN_SIZE + 1) { hann.push(0.5 - 0.5 * std.f32.cos(TAU * i.to_f32() / HANN_SIZE.to_f32())) }
+    Grains { line: DelayLine.new(8192), out: Vec.filled(GRAIN_OUT, 0.0), hann, rng: Noise.new(0x9e37_79b9) }
+}
+
+/// Remembers audio without playing it, so the first grains after a switch have something real.
+pub fn Grains.feed(mut g: Grains, x: f32) {
+    g.line.push(x)
+    g.written += 1.0
+}
+
+/// `period` is the voice's cycle length from the tracker (0 = no pitch). `pitch` 2.0 is an
+/// octave up; `formant` 2.0 makes the speaker sound half the size.
+pub fn Grains.process(mut g: Grains, x: f32, period: f32, pitch: f32, formant: f32) -> f32 {
+    g.feed(x)
+    g.until -= 1.0
+    if g.until <= 0.0 {
+        let spacing = std.f32.max(g.grain(period, std.f32.clamp(pitch, 0.25, 4.0), std.f32.clamp(formant, 0.4, 2.5)), 12.0)
+        g.until += spacing
+        if g.until <= 0.0 { g.until = spacing }
+    }
+    let y = g.out[g.out_pos]
+    g.out[g.out_pos] = 0.0
+    g.out_pos = (g.out_pos + 1) % GRAIN_OUT
+    y
+}
+
+/// Lays down one grain and returns how long to wait before the next.
+fn Grains.grain(mut g: Grains, period: f32, pitch: f32, formant: f32) -> f32 {
+    let voiced = period > 0.0
+    let t_in = if voiced { std.f32.clamp(period, 40.0, 900.0) } else { NOISE_PERIOD }
+    let cycle = t_in.to_f64()
+    // the grain reads one cycle either side of its centre, so the centre must be that old
+    let limit = g.written - 1.0 - cycle - 2.0
+    if voiced {
+        // step forward whole cycles, so every grain is cut at the same point in the cycle
+        if g.mark > limit || g.mark < limit - 4.0 * cycle { g.mark = limit }
+        while g.mark + cycle <= limit { g.mark += cycle }
+    } else {
+        // no pitch: scatter the grains so the noise doesn't pick up a buzz of its own
+        g.mark = limit - (g.rng.unit() * 0.5 * t_in).to_f64()
+    }
+    let len = std.num.clamp((2.0 * t_in / formant).to_u64(), 16, GRAIN_OUT - 1)
+    let flen = len.to_f32()
+    let spacing = if voiced { t_in / pitch } else { 0.5 * flen }
+    // overlapping more grains adds up louder; even it out roughly (the level match does the rest)
+    let gain = std.f32.clamp(std.f32.sqrt(2.0 * spacing / flen), 0.4, 1.6)
+    // how long ago the grain's first sample was heard; each sample moves `formant` closer
+    let first = (g.written - 1.0 - g.mark).to_f32() + 0.5 * flen * formant
+    let window_step = HANN_SIZE.to_f32() / flen
+    for i in 0..len {
+        let fi = i.to_f32()
+        let w = g.hann[(fi * window_step).to_u64()]
+        let j = (g.out_pos + i) % GRAIN_OUT
+        g.out[j] += w * gain * g.line.read_smooth(first - fi * formant)
+    }
+    spacing
+}
+
+pub fn Grains.clear(mut g: Grains) {
+    zero(mut g.out)
+    g.until = 0.0
+    g.mark = g.written
+}
+
+// Twelve bits, one per note of the octave starting at C: the notes auto-tune may land on.
+pub const SCALE_OFF: u32 = 0
+pub const SCALE_CHROMATIC: u32 = 0xFFF
+/// C major: the plain "sung" sound.
+pub const SCALE_MAJOR: u32 = 0b1010_1011_0101
+/// A minor pentatonic: fewer notes, so bigger and more obvious jumps.
+pub const SCALE_PENTATONIC: u32 = 0b0010_1001_0101
+/// Only C and G: a voice that can sing two notes.
+pub const SCALE_FIFTHS: u32 = 0b0000_1000_0001
+/// Whole tones: dreamlike and slightly wrong.
+pub const SCALE_WHOLE_TONE: u32 = 0b0101_0101_0101
+
+pub struct Tuner {
+    /// log2 of the speaker's usual pitch in Hz.
+    usual: f32 = 7.129283
+    /// The note being sung (see `on_note`).
+    note: f32 = 0.0
+    on_note: bool = false
+    crack_left: f32 = 0.0
+    crack_semis: f32 = 0.0
+    was_voiced: bool = false
+    drift: f32 = 0.0
+    drift_goal: f32 = 0.0
+    drift_left: f32 = 0.0
+    rng: Noise
+    /// The pitch ratio to apply right now.
+    ratio: f32 = 1.0
+    /// The pitch being produced, in Hz (0 while there is none).
+    out_hz: f32 = 0.0
+}
+
+pub fn Tuner.new() -> Tuner { Tuner { rng: Noise.new(0x0bad_cafe) } }
+
+/// log2(440): the A that note number 69 stands for.
+const LOG_A4: f32 = 8.78136
+
+/// Call every `elapsed` samples with the tracker's latest period.
+pub fn Tuner.update(mut t: Tuner, p: Params, period: f32, sr: f32, elapsed: f32) {
+    let dt = elapsed / sr
+    // the wander: every second or so, head for a new random offset
+    if p.drift > 0.0 {
+        t.drift_left -= dt
+        if t.drift_left <= 0.0 {
+            t.drift_left = 0.5 + 0.9 * t.rng.unit()
+            t.drift_goal = t.rng.sample()
+        }
+        t.drift += (t.drift_goal - t.drift) * std.f32.min(dt / 0.35, 1.0)
+    } else { t.drift = 0.0 }
+
+    let voiced = period > 0.0
+    if p.crack > 0.0 {
+        t.crack_left -= dt
+        // cracks start at the beginning of a word, or sometimes in the middle of one
+        let chance = if voiced && !t.was_voiced { 0.35 * p.crack } else { 0.9 * p.crack * dt }
+        if voiced && t.crack_left < -0.25 && t.rng.unit() < chance {
+            t.crack_left = 0.08 + 0.22 * t.rng.unit()
+            t.crack_semis = 7.0 + 7.0 * t.rng.unit()
+        }
+    } else { t.crack_left = 0.0 }
+    t.was_voiced = voiced
+
+    let extra = p.drift * t.drift + (if t.crack_left > 0.0 { t.crack_semis } else { 0.0 })
+    if !voiced {
+        t.ratio = semitone_ratio(p.pitch + extra)
+        t.out_hz = 0.0
+        t.on_note = false
+        return
+    }
+    let heard = std.f32.log2(sr / period)
+    let centre: f32 = 0.0
+    if p.centre_hz > 0.0 { centre = std.f32.log2(p.centre_hz) } else {
+        t.usual += (heard - t.usual) * std.f32.min(dt / 1.5, 1.0)
+        centre = t.usual
+    }
+    let wanted = centre + (heard - centre) * p.intonation + (p.pitch + extra) / 12.0
+    if p.scale != 0 {
+        // as a note number: 69 is the A at 440 Hz, and each whole number is a semitone
+        let note = 69.0 + 12.0 * (wanted - LOG_A4)
+        // stay on the note we're on until the voice is clearly nearer another
+        if !t.on_note || std.f32.abs(note - t.note) > 0.65 || !allowed(p.scale, std.f32.round(t.note).to_i64()) {
+            t.note = nearest_note(p.scale, note)
+            t.on_note = true
+        }
+        wanted = LOG_A4 + (t.note - 69.0) / 12.0
+    } else { t.on_note = false }
+    t.ratio = std.f32.clamp(octaves(wanted - heard), 0.25, 4.0)
+    t.out_hz = octaves(heard) * t.ratio
+}
+
+pub fn Tuner.clear(mut t: Tuner) {
+    t.on_note = false
+    t.crack_left = 0.0
+    t.was_voiced = false
+    t.ratio = 1.0
+    t.out_hz = 0.0
+}
+
+fn allowed(scale: u32, note: i64) -> bool {
+    let class = (((note % 12) + 12) % 12).to_u32()
+    scale & (1u32 << class) != 0
+}
+
+/// The closest note number the scale allows.
+fn nearest_note(scale: u32, note: f32) -> f32 {
+    let base = std.f32.round(note).to_i64()
+    let best = std.f32.round(note)
+    let gap: f32 = 1000.0
+    for d in -6i64..7i64 {
+        let n = base + d
+        let away = std.f32.abs(n.to_f32() - note)
+        if allowed(scale, n) && away < gap {
+            gap = away
+            best = n.to_f32()
+        }
+    }
+    best
+}

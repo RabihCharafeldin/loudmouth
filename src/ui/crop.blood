@@ -1,0 +1,371 @@
+/// The clip editor: pick part of a song on its waveform and add it to the board.
+namespace loudmouth.ui
+
+const SRATE: f64 = 48000.0
+const MIN_PART: f64 = 2400.0
+const MIN_VIEW: f64 = 24000.0
+
+/// "1:23.46"; no decimals gives "1:23".
+pub fn clock(seconds: f64, decimals: u64) -> str {
+    let scale: u64 = if decimals == 0 { 1 } else if decimals == 1 { 10 } else { 100 }
+    let t = std.f64.max(seconds, 0.0) * scale.to_f64()
+    let ticks = (if decimals == 0 { std.f64.floor(t) } else { std.f64.round(t) }).to_u64()
+    let m = ticks / (60 * scale)
+    let s = ticks / scale % 60
+    let out = "$m:${if s < 10 { "0" } else { "" }}$s"
+    if decimals == 0 { return out }
+    let f = ticks % scale
+    "$out.${if decimals == 2 && f < 10 { "0" } else { "" }}$f"
+}
+
+/// "12.5", "0:12.5" or "1:02" as seconds.
+pub fn read_clock(text: str) -> Option<f64> {
+    let whole = loudmouth.app.bytes_of(text.trim())
+    let colon: Option<u64> = .None
+    for i in 0..whole.len() {
+        if whole[i] == 0x2C { whole[i] = 0x2E }
+        if whole[i] == 0x3A { colon = .Some(i) }
+    }
+    let .Some(c) = colon else { return loudmouth.app.number(loudmouth.app.text_of(whole)) }
+    let m: f64 = 0.0
+    if c > 0 { if loudmouth.app.number(loudmouth.app.text_of(whole[..c])) is .Some(x) { m = x } else { return .None } }
+    if loudmouth.app.number(loudmouth.app.text_of(whole[(c + 1)..])) is .Some(s) { .Some(m * 60.0 + s) } else { .None }
+}
+
+fn look_at(mut c: loudmouth.app.Crop, start: f64, span: f64) {
+    let n = c.n.to_f64()
+    c.span = std.f64.min(std.f64.max(span, MIN_VIEW), n)
+    c.view = std.f64.max(std.f64.min(start, n - c.span), 0.0)
+}
+
+/// Plays part of the file in the headphones.
+fn listen(mut a: loudmouth.app.App, from: f64, to: f64) {
+    if to <= from { return }
+    if !a.mon_open {
+        a.say("Pick your headphones in the audio setup to hear previews.", WARN, 4000)
+        return
+    }
+    let data = a.crop.data.slice(from.to_u64() * 2, std.num.min(to.to_u64(), a.crop.n) * 2)
+    let g = a.cfg.mon_volume.to_f32() / 100.0
+    a.asks.push(.Preview { key: loudmouth.audio.PREVIEW, data, gain: if g > 0.05 { g } else { 0.5 } })
+    a.crop.heard_from = from
+}
+
+fn hush(mut a: loudmouth.app.App) { a.asks.push(.Stop { key: loudmouth.audio.PREVIEW }) }
+
+/// Takes over what was typed in the Start and End boxes.
+fn read_fields(mut c: loudmouth.app.Crop) {
+    if read_clock(c.from_text) is .Some(s) {
+        if read_clock(c.to_text) is .Some(t) {
+            let from = std.f64.clamp(s * SRATE, 0.0, c.n.to_f64())
+            let to = std.f64.clamp(t * SRATE, 0.0, c.n.to_f64())
+            if to >= from + MIN_PART {
+                c.from = from
+                c.to = to
+            }
+        }
+    }
+}
+
+/// Cuts the clip, fades its ends, and has it saved.
+fn save(mut a: loudmouth.app.App) {
+    if a.crop.saving || a.crop.n == 0 { return }
+    read_fields(mut a.crop)
+    let data = a.crop.data.slice(a.crop.from.to_u64() * 2, std.num.min(a.crop.to.to_u64(), a.crop.n) * 2)
+    let frames = data.len() / 2
+    if frames == 0 { return }
+    // tiny fades, so the clip never starts or ends with a click
+    let fade_in = std.num.min(frames / 2, 288)
+    let fade_out = std.num.min(frames / 2, if a.crop.fade { 16800 } else { 288 })
+    for i in 0..fade_in {
+        let g = i.to_f32() / fade_in.to_f32()
+        for k in 0..2u64 { data[i * 2 + k] = (data[i * 2 + k].to_f32() * g).to_i16() }
+    }
+    for i in 0..fade_out {
+        let g = i.to_f32() / fade_out.to_f32()
+        let j = frames - 1 - i
+        for k in 0..2u64 { data[j * 2 + k] = (data[j * 2 + k].to_f32() * g).to_i16() }
+    }
+    let name = loudmouth.app.clean_name(a.crop.name)
+    if name.len() == 0 { name = loudmouth.app.clean_name(a.crop.fallback) }
+    if name.len() == 0 { name = "Clip" }
+    a.crop.saving = true
+    a.jobs.push(.Save { dir: a.sounds_dir(), name, data })
+}
+
+fn crop_dialog(mut a: loudmouth.app.App, mut u: Ui) needs { loudmouth.win.Win } {
+    let w = std.f32.clamp(u.w - 60.0, 690.0, 1050.0)
+    let (b, _) = dialog_box(mut u, w, 508.0)
+    let l = b.x + 24.0
+    let r = b.right() - 24.0
+    let inner = r - l
+    let ready = a.crop.n > 0 && !a.crop.saving
+    let from_id = id("crop-from")
+    let to_id = id("crop-to")
+    let name_id = id("crop-name")
+    // Space and Enter belong to whichever box is being typed in; Enter in the name still adds
+    let in_time = u.is_typing(from_id) || u.is_typing(to_id)
+    let in_box = in_time || u.is_typing(name_id)
+
+    let e = u.text(l, b.y + 34.0, ICON, I_SCISSORS, ACCENT)
+    let title = u.text(e + 8.0, b.y + 34.0, H2, "Crop a sound", TEXT)
+    let file = loudmouth.app.file_name(a.crop.path)
+    if a.crop.n > 0 { file = "$file  ·  ${clock(a.crop.n.to_f64() / SRATE, 0)}" }
+    let fw = std.f32.min(u.width(SMALL, file), r - title - 24.0)
+    u.text_cut(r - fw - 1.0, b.y + 34.0, fw + 2.0, SMALL, file, MUTED)
+
+    u.canvas.round(box(l, b.y + 60.0, inner, 262.0), 14.0, TILE, 1.0)
+    waveform(mut a, mut u, box(l + 10.0, b.y + 70.0, inner - 20.0, 200.0))
+    overview(mut a, mut u, box(l + 10.0, b.y + 278.0, inner - 20.0, 34.0))
+
+    // the part picked, as numbers
+    let cy = b.y + 350.0
+    let x = l
+    for i in 0..2u64 {
+        let who = if i == 0 { from_id } else { to_id }
+        x = u.text(x, cy, SMALL, if i == 0 { "Start" } else { "End" }, MUTED) + 8.0
+        let f = box(x, cy - 16.0, 92.0, 32.0)
+        let typing = u.is_typing(who)
+        u.canvas.bordered(f, 9.0, TILE, if typing { ACCENT } else { BORDER }, 1.0)
+        let now = clock((if i == 0 { a.crop.from } else { a.crop.to }) / SRATE, 2)
+        if !typing { if i == 0 { a.crop.from_text = now } else { a.crop.to_text = now } }
+        let enter = if i == 0 { u.edit(who, f.shrink(6.0), mut a.crop.from_text, BODY_BOLD, true, "", TEXT) } else { u.edit(who, f.shrink(6.0), mut a.crop.to_text, BODY_BOLD, true, "", TEXT) }
+        if enter { u.blur() }
+        if typing && !u.is_typing(who) && ready { read_fields(mut a.crop) }
+        x = f.right() + 14.0
+    }
+    x = u.text(x, cy, SMALL, "Length", MUTED) + 8.0
+    let _ = u.text(x, cy, BODY_BOLD, "${two_places((a.crop.to - a.crop.from) / SRATE)} s", TEXT)
+    if u.switch(id("crop-fade"), r, cy, a.crop.fade, ACCENT) { a.crop.fade = !a.crop.fade }
+    let right = u.text_right(r - 48.0, cy, SMALL, "Fade out", MUTED) - 14.0
+    let labels: [str; 3] = ["Zoom to selection", "Show all", "Select all"]
+    let icons: [str; 3] = [I_MAGNIFYING_GLASS_PLUS, I_MAGNIFYING_GLASS_MINUS, I_SELECTION_ALL]
+    for i in 0..3u64 {
+        // on a narrow window the words give way to just the icons
+        let label = if inner > 860.0 { labels[i] } else { "" }
+        let (go, left) = u.pill_right(id(labels[i]), right, cy, icons[i], label, PLAIN.small())
+        if label.len() == 0 { u.hint(box(left, cy - 15.0, 30.0, 30.0), labels[i]) }
+        right = left - 8.0
+        if go && ready {
+            if i == 0 {
+                let len = a.crop.to - a.crop.from
+                let from = a.crop.from
+                look_at(mut a.crop, from - len * 0.15, len * 1.3)
+            } else if i == 1 {
+                let n = a.crop.n.to_f64()
+                look_at(mut a.crop, 0.0, n)
+            } else {
+                a.crop.from = 0.0
+                a.crop.to = a.crop.n.to_f64()
+            }
+        }
+    }
+
+    // listen, name, add
+    let cy2 = b.y + 402.0
+    let playing = a.preview > 0
+    if u.pill(id("crop-play"), l, cy2, I_PLAY, "Preview", PLAIN) && ready {
+        let from = a.crop.from
+        let to = a.crop.to
+        listen(mut a, from, to)
+    }
+    let x2 = l + u.pill_width(I_PLAY, "Preview", PLAIN) + 8.0
+    if u.pill(id("crop-stop"), x2, cy2, I_STOP, "", PLAIN) { hush(mut a) }
+    let nx = u.text(x2 + 54.0, cy2, SMALL, "Name", MUTED) + 8.0
+    let (add, x3) = u.pill_right(id("crop-add"), r, cy2, I_PLUS, if a.crop.saving { "Saving…" } else { "Add to soundboard" }, if ready { PRIMARY } else { Look { fill: BORDER, hover: BORDER, fg: MUTED, ..PRIMARY } })
+    let (cancel, x4) = u.pill_right(id("crop-cancel"), x3 - 8.0, cy2, "", "Cancel", PLAIN)
+    let f = box(nx, cy2 - 18.0, x4 - 10.0 - nx, 36.0)
+    u.canvas.bordered(f, 10.0, TILE, if u.is_typing(name_id) { ACCENT } else { BORDER }, 1.0)
+    let enter = u.edit(name_id, box(f.x + 10.0, f.y, f.w - 20.0, f.h), mut a.crop.name, BODY, false, "", TEXT)
+
+    u.text_mid(b.cx(), b.y + 450.0, SMALL, "Drag on the waveform to select  ·  drag the edges to fine-tune  ·  click anywhere to listen from there", DIM)
+    u.text_mid(b.cx(), b.y + 470.0, SMALL, "Scroll = zoom   ·   Shift + scroll = move   ·   Space = preview   ·   Enter = add   ·   Esc = cancel", DIM)
+
+    if ready && !in_box && u.take_key(32) {
+        if playing { hush(mut a) } else {
+            let from = a.crop.from
+            let to = a.crop.to
+            listen(mut a, from, to)
+        }
+    }
+    if ready && (add || enter || (!in_box && u.take_key(13))) { save(mut a) }
+    if (cancel || (u.take_key(27))) && !a.crop.saving {
+        hush(mut a)
+        u.blur()
+        a.crop = loudmouth.app.Crop { path: "", name: "", fallback: "" }
+        a.dialog = .Nothing
+        a.next_song()
+    }
+    if a.preview > 0 || a.crop.loading || a.crop.saving { u.lively = true }
+}
+
+fn two_places(v: f64) -> str {
+    let n = std.f64.round(std.f64.max(v, 0.0) * 100.0).to_u64()
+    "${n / 100}.${if n % 100 < 10 { "0" } else { "" }}${n % 100}"
+}
+
+/// The lowest and highest sample for frames `from..to`.
+fn extent(c: loudmouth.app.Crop, from: f64, to: f64) -> (f32, f32) {
+    let a = from.to_u64()
+    let z = std.num.min(std.num.max(to.to_u64(), a + 1), c.n)
+    if a >= z { return (0.0, 0.0) }
+    let lo: i32 = 32767
+    let hi: i32 = -32767
+    if z - a >= 2 * loudmouth.app.BLOCK {
+        for i in (a / loudmouth.app.BLOCK)..std.num.min((z - 1) / loudmouth.app.BLOCK + 1, c.low.len()) {
+            lo = std.num.min(lo, c.low[i].to_i32())
+            hi = std.num.max(hi, c.high[i].to_i32())
+        }
+    } else {
+        for i in a..z {
+            let v = (c.data[2 * i].to_i32() + c.data[2 * i + 1].to_i32()) / 2
+            lo = std.num.min(lo, v)
+            hi = std.num.max(hi, v)
+        }
+    }
+    (lo.to_f32() / 32767.0, hi.to_f32() / 32767.0)
+}
+
+fn waveform(mut a: loudmouth.app.App, mut u: Ui, b: Box) needs { loudmouth.win.Win } {
+    let wave = box(b.x, b.y, b.w, b.h - 22.0)
+    if a.crop.n == 0 {
+        let bad = a.crop.problem.len() > 0
+        let text = if bad { "Couldn't open this file: ${a.crop.problem}" } else { "Loading…" }
+        u.text_mid(b.cx(), b.cy(), BODY, text, if bad { BAD } else { MUTED })
+        return
+    }
+    let n = a.crop.n.to_f64()
+    let hit = u.hit(id("wave"), b)
+    let per = a.crop.span / b.w.to_f64()
+    let frame = a.crop.view + (u.mx - b.x).to_f64() * per
+    let x0 = b.x + ((a.crop.from - a.crop.view) / per).to_f32()
+    let x1 = b.x + ((a.crop.to - a.crop.view) / per).to_f32()
+    let near0 = std.f32.abs(u.mx - x0)
+    let near1 = std.f32.abs(u.mx - x1)
+
+    if hit.hovered && u.pressed {
+        a.crop.press_x = u.mx
+        a.crop.moved = false
+        a.crop.drag = if near0 <= 8.0 && near0 <= near1 { 1 } else if near1 <= 8.0 { 2 } else if u.mx > x0 && u.mx < x1 { 3 } else { 4 }
+        a.crop.grip = if a.crop.drag == 3 { frame - a.crop.from } else { frame }
+    }
+    if a.crop.drag > 0 {
+        if std.f32.abs(u.mx - a.crop.press_x) > 3.0 { a.crop.moved = true }
+        if a.crop.moved && (u.down || u.released) {
+            let f = std.f64.clamp(frame, 0.0, n)
+            match a.crop.drag {
+                1 => a.crop.from = std.f64.max(std.f64.min(f, a.crop.to - MIN_PART), 0.0)
+                2 => a.crop.to = std.f64.min(std.f64.max(f, a.crop.from + MIN_PART), n)
+                3 => {
+                    let len = a.crop.to - a.crop.from
+                    a.crop.from = std.f64.max(std.f64.min(f - a.crop.grip, n - len), 0.0)
+                    a.crop.to = a.crop.from + len
+                }
+                _ => {
+                    a.crop.from = std.f64.max(std.f64.min(a.crop.grip, f), 0.0)
+                    a.crop.to = std.f64.min(std.f64.max(std.f64.max(a.crop.grip, f), a.crop.from + MIN_PART), n)
+                }
+            }
+        }
+        if u.released || !u.down {
+            if u.released && !a.crop.moved && hit.hovered {
+                // a plain click: listen from there
+                let f = std.f64.max(std.f64.min(frame, n - 1.0), 0.0)
+                let to = if f >= a.crop.from && f < a.crop.to { a.crop.to } else { n }
+                listen(mut a, f, to)
+            }
+            a.crop.drag = 0
+        }
+    }
+    if hit.hovered {
+        u.cursor = if std.f32.min(near0, near1) <= 8.0 { SIZE_WE } else if u.mx > x0 && u.mx < x1 { MOVE } else { CROSS }
+        if u.wheel != 0.0 {
+            let view = a.crop.view
+            let span = a.crop.span
+            if u.shift { look_at(mut a.crop, view - span * 0.12 * (if u.wheel > 0.0 { 1.0 } else { -1.0 }), span) } else {
+                let new = std.f64.min(std.f64.max(span * (if u.wheel > 0.0 { 0.8 } else { 1.25 }), MIN_VIEW), n)
+                look_at(mut a.crop, frame - (u.mx - b.x).to_f64() / b.w.to_f64() * new, new)
+            }
+            u.wheel = 0.0
+        }
+    }
+
+    // drawing
+    let per = a.crop.span / b.w.to_f64()
+    let x0 = b.x + ((a.crop.from - a.crop.view) / per).to_f32()
+    let x1 = b.x + ((a.crop.to - a.crop.view) / per).to_f32()
+    let old = u.canvas.clip_to(b)
+    u.canvas.rect(box(x0, wave.y, x1 - x0, wave.h), blend(TILE, ACCENT, 0.12))
+    let mid = wave.cy()
+    let amp = wave.h * 0.5 - 8.0
+    u.canvas.rect(box(b.x, mid, b.w, 1.0), BORDER)
+    let lit = blend(ACCENT, WHITE, 0.3)
+    let thin = 1.0 / u.canvas.scale
+    let columns = (b.w * u.canvas.scale).to_u64()
+    for i in 0..columns {
+        let x = b.x + i.to_f32() * thin
+        let f = a.crop.view + (x - b.x).to_f64() * per
+        let (lo, hi) = extent(a.crop, f, f + per * thin.to_f64())
+        let top = mid - hi * amp
+        u.canvas.rect(box(x, top, thin, std.f32.max(mid - lo * amp - top, 1.0)), if x >= x0 && x <= x1 { lit } else { DIM })
+    }
+    let grip = blend(ACCENT, WHITE, 0.45)
+    for x in [x0, x1] {
+        u.canvas.rect(box(x - 1.0, wave.y, 2.0, wave.h), grip)
+        u.canvas.round(box(x - 5.0, mid - 16.0, 10.0, 32.0), 5.0, grip, 1.0)
+    }
+    if a.preview > 0 {
+        let f = a.crop.heard_from + (a.preview - 1).to_f64()
+        let x = b.x + ((f - a.crop.view) / per).to_f32()
+        if x > b.right() - 4.0 && a.crop.drag == 0 {
+            let span = a.crop.span
+            look_at(mut a.crop, f - span * 0.1, span)
+        }
+        u.canvas.rect(box(x - 1.0, wave.y, 2.0, wave.h), WHITE)
+    }
+    // the ruler
+    let seconds = a.crop.span / SRATE
+    let gap: f64 = 600.0
+    let steps: [f64; 12] = [300.0, 120.0, 60.0, 30.0, 15.0, 10.0, 5.0, 2.0, 1.0, 0.5, 0.25, 0.1]
+    for s in steps { if b.w.to_f64() / (seconds / s) >= 80.0 { gap = s } }
+    let t = std.f64.ceil(a.crop.view / SRATE / gap) * gap
+    while t * SRATE <= a.crop.view + a.crop.span {
+        let x = b.x + ((t * SRATE - a.crop.view) / per).to_f32()
+        u.canvas.rect(box(x, wave.bottom(), 1.0, 5.0), DIM)
+        let _ = u.text(x + 3.0, wave.bottom() + 13.0, SMALL, clock(t, if gap < 1.0 { (if gap == 0.25 { 2u64 } else { 1u64 }) } else { 0 }), DIM)
+        t += gap
+    }
+    u.canvas.clip = old
+}
+
+/// The whole file, small, with the part on screen framed.
+fn overview(mut a: loudmouth.app.App, mut u: Ui, b: Box) {
+    let back = blend(TILE, BG, 0.5)
+    u.canvas.round(b, 4.0, back, 1.0)
+    if a.crop.n == 0 { return }
+    let n = a.crop.n.to_f64()
+    let hit = u.hit(id("overview"), b)
+    if hit.hovered { u.cursor = HAND }
+    if hit.held {
+        let span = a.crop.span
+        look_at(mut a.crop, (u.mx - b.x).to_f64() / b.w.to_f64() * n - span * 0.5, span)
+    }
+    let sx = b.w.to_f64() / n
+    u.canvas.rect(box(b.x + (a.crop.from * sx).to_f32(), b.y, ((a.crop.to - a.crop.from) * sx).to_f32(), b.h), blend(back, ACCENT, 0.35))
+    let thin = 1.0 / u.canvas.scale
+    let columns = (b.w * u.canvas.scale).to_u64()
+    let per = n / columns.to_f64()
+    for i in 0..columns {
+        let (lo, hi) = extent(a.crop, i.to_f64() * per, (i + 1).to_f64() * per)
+        let top = b.cy() - hi * (b.h * 0.5 - 3.0)
+        u.canvas.rect(box(b.x + i.to_f32() * thin, top, thin, std.f32.max(b.cy() - lo * (b.h * 0.5 - 3.0) - top, 1.0)), DIM)
+    }
+    if a.crop.span < n - 2.0 {
+        let x = b.x + (a.crop.view * sx).to_f32()
+        let w = std.f32.max((a.crop.span * sx).to_f32(), 3.0)
+        u.canvas.rect(box(x, b.y + 1.0, w, 1.0), TEXT)
+        u.canvas.rect(box(x, b.bottom() - 2.0, w, 1.0), TEXT)
+        u.canvas.rect(box(x, b.y + 1.0, 1.0, b.h - 2.0), TEXT)
+        u.canvas.rect(box(x + w - 1.0, b.y + 1.0, 1.0, b.h - 2.0), TEXT)
+    }
+}

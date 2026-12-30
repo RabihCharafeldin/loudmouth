@@ -1,0 +1,146 @@
+/// Loudness: levelling every sound so the board plays about equally loud, and a limiter so loud
+/// settings stay clean.
+namespace loudmouth.audio
+
+/// Samples per second everywhere inside the app.
+pub const SR: u64 = 48000
+pub const SRF: f32 = 48000.0
+
+/// LUFS every board sound is levelled to.
+const TARGET_LOUDNESS_DB: f64 = -10.0
+/// A sound is never boosted or cut by more than this.
+const MAX_LEVEL_DB: f64 = 18.0
+
+/// A filter in double precision, for measuring.
+@derive(Copy)
+struct Meter { b0: f64, b1: f64, b2: f64, a1: f64, a2: f64, z1: f64 = 0.0, z2: f64 = 0.0 }
+
+fn Meter.run(mut m: Meter, x: f64) -> f64 {
+    let y = m.b0 * x + m.z1
+    m.z1 = m.b1 * x - m.a1 * y + m.z2
+    m.z2 = m.b2 * x - m.a2 * y
+    y
+}
+
+// The ITU-R BS.1770 "K" weighting at 48 kHz: a high shelf plus a high-pass filter that model how
+// loud sound feels, rather than how big the waveform is.
+fn shelf() -> Meter { Meter { b0: 1.53512485958697, b1: -2.69169618940638, b2: 1.19839281085285, a1: -1.69065929318241, a2: 0.73248077421585 } }
+fn rumble() -> Meter { Meter { b0: 1.0, b1: -2.0, b2: 1.0, a1: -1.99004745483398, a2: 0.99007225036621 } }
+
+/// Loudness of an interleaved stereo 48 kHz clip in LUFS, or `None` for silence: measured over
+/// 100 ms blocks, with silence and quiet tails gated out.
+pub fn loudness_db(stereo: [f32]) -> Option<f64> {
+    let frames = stereo.len() / 2
+    if frames == 0 { return .None }
+    let block = std.num.min(SR / 10, frames)
+    let shelf_l = shelf()
+    let shelf_r = shelf()
+    let rumble_l = rumble()
+    let rumble_r = rumble()
+    let powers: Vec<f64> = []
+    for b in 0..(frames / block) {
+        let sum: f64 = 0.0
+        for i in (b * block)..((b + 1) * block) {
+            let l = rumble_l.run(shelf_l.run(stereo[2 * i].to_f64()))
+            let r = rumble_r.run(shelf_r.run(stereo[2 * i + 1].to_f64()))
+            sum += l * l + r * r
+        }
+        powers.push(sum / block.to_f64())
+    }
+    // -70 LUFS is silence; then ignore blocks more than 10 LU under the clip's average
+    let .Some(all) = mean_above(powers, 0.000000117246) else { return .None }
+    let loud = mean_above(powers, std.f64.max(all * 0.1, 0.000000117246)) ?? all
+    .Some(-0.691 + 10.0 * std.f64.log10(loud))
+}
+
+fn mean_above(xs: [f64], floor: f64) -> Option<f64> {
+    let sum: f64 = 0.0
+    let n: f64 = 0.0
+    for x in xs {
+        if x > floor {
+            sum += x
+            n += 1.0
+        }
+    }
+    if n > 0.0 { .Some(sum / n) } else { .None }
+}
+
+/// How much to turn a clip up (or down) so it plays at the target loudness. Peaks may end up above
+/// full scale; the output limiter takes care of them.
+pub fn level_for(stereo: [f32]) -> f32 {
+    let .Some(loud) = loudness_db(stereo) else { return 1.0 }
+    let db = std.f64.clamp(TARGET_LOUDNESS_DB - loud, -MAX_LEVEL_DB, MAX_LEVEL_DB)
+    std.f64.pow(10.0, db / 20.0).to_f32()
+}
+
+/// Samples as 16-bit numbers, which take half the memory.
+pub fn to_shorts(xs: [f32]) -> Vec<i16> {
+    let out: Vec<i16> = Vec.with_capacity(xs.len())
+    for x in xs { out.push(std.f32.round(std.f32.clamp(x, -1.0, 1.0) * 32767.0).to_i16()) }
+    out
+}
+
+/// Gain is worked out every 32 frames (0.7 ms) and blended linearly in between.
+const CHUNK: u64 = 32
+
+/// A smooth peak limiter for one output stream.
+///
+/// Volumes above 100 % would otherwise be hard-clipped at full scale, which squares off the
+/// waveform: it sounds crunchy, and the noise suppression in Discord and games treats that
+/// distortion as noise and turns it down. The limiter lowers the gain just enough to keep peaks
+/// under the ceiling, then eases back up, so loud settings stay loud and clean.
+pub struct Limiter {
+    ceiling: f32
+    /// Share of the gain reduction still left after one chunk.
+    keep: f32
+    /// Gain at the end of the previous block.
+    g: f32 = 1.0
+    need: Vec<f32> = []
+    env: Vec<f32> = []
+}
+
+pub fn Limiter.new(ceiling_db: f32, release_seconds: f32) -> Limiter {
+    Limiter { ceiling: loudmouth.voice.db_gain(ceiling_db), keep: std.f32.exp(-(CHUNK.to_f32()) / (release_seconds * SRF)) }
+}
+
+/// Limits an interleaved stereo block in place.
+pub fn Limiter.process(mut l: Limiter, mut mix: Vec<f32>) {
+    let frames = mix.len() / 2
+    if frames == 0 { return }
+    l.need.clear()
+    let lowest: f32 = 1.0
+    let at: u64 = 0
+    while at < frames {
+        let end = std.num.min(at + CHUNK, frames)
+        let peak: f32 = 0.000000001
+        for x in mix.view_of()[(at * 2)..(end * 2)] { peak = std.f32.max(peak, std.f32.abs(x)) }
+        let need = std.f32.min(l.ceiling / peak, 1.0)
+        lowest = std.f32.min(lowest, need)
+        l.need.push(need)
+        at = end
+    }
+    if l.g >= 1.0 && lowest >= 1.0 { return } // nothing too loud and nothing left to release
+
+    // The gain each chunk is allowed: drops instantly, recovers gradually.
+    l.env.clear()
+    let g = l.g
+    for need in l.need {
+        g = std.f32.min(need, 1.0 - (1.0 - g) * l.keep)
+        l.env.push(g)
+    }
+    // The gain at each chunk boundary must suit the chunks on both sides of it, so a linear
+    // ramp between two boundaries never exceeds what the chunk in between allows.
+    let chunks = l.need.len()
+    for k in 0..chunks {
+        let g0 = if k == 0 { std.f32.min(l.g, l.need[0]) } else { std.f32.min(l.env[k - 1], l.env[k]) }
+        let g1 = if k + 1 < chunks { std.f32.min(l.env[k], l.env[k + 1]) } else { l.env[k] }
+        let a = k * CHUNK
+        for i in a..std.num.min(a + CHUNK, frames) {
+            let gain = g0 + (g1 - g0) * (i - a).to_f32() / CHUNK.to_f32()
+            mix[i * 2] *= gain
+            mix[i * 2 + 1] *= gain
+        }
+    }
+    let last = l.env[chunks - 1]
+    l.g = if last > 0.9999 { 1.0 } else { last }
+}

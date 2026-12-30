@@ -1,0 +1,42 @@
+/// Hotkeys as Windows virtual-key codes plus modifier flags, the format the settings file stores.
+namespace loudmouth.app
+
+pub const MOD_ALT: u32 = 1
+pub const MOD_CONTROL: u32 = 2
+pub const MOD_SHIFT: u32 = 4
+pub const MOD_WIN: u32 = 8
+
+@derive(Copy, Eq)
+pub struct Hotkey { mods: u32, vk: u32 }
+
+/// Shift, Ctrl, Alt and the Windows keys, in all their left/right variants.
+pub fn is_modifier(vk: u32) -> bool { (vk >= 0x10 && vk <= 0x12) || vk == 0x5B || vk == 0x5C || (vk >= 0xA0 && vk <= 0xA5) }
+
+/// The name of a key that doesn't need the keyboard layout; empty for one that does.
+pub fn key_name(vk: u32) -> str {
+    let special = match vk {
+        0x08 => "Backspace", 0x09 => "Tab", 0x0D => "Enter", 0x13 => "Pause", 0x14 => "CapsLock", 0x1B => "Esc", 0x20 => "Space"
+        0x21 => "PageUp", 0x22 => "PageDown", 0x23 => "End", 0x24 => "Home"
+        0x25 => "Left", 0x26 => "Up", 0x27 => "Right", 0x28 => "Down", 0x2C => "PrintScreen", 0x2D => "Insert", 0x2E => "Delete"
+        0x6A => "Num *", 0x6B => "Num +", 0x6D => "Num -", 0x6E => "Num .", 0x6F => "Num /", 0x90 => "NumLock", 0x91 => "ScrollLock"
+        0xAD => "Mute", 0xAE => "Vol-", 0xAF => "Vol+", 0xB0 => "Next track", 0xB1 => "Prev track", 0xB2 => "Stop media", 0xB3 => "Play/Pause"
+        _ => ""
+    }
+    if special.len() > 0 { return special }
+    if (vk >= 0x30 && vk <= 0x39) || (vk >= 0x41 && vk <= 0x5A) { return text_of([vk.to_u8()]) }
+    if vk >= 0x60 && vk <= 0x69 { return "Num ${vk - 0x60}" }
+    if vk >= 0x70 && vk <= 0x87 { return "F${vk - 0x6F}" }
+    ""
+}
+
+pub fn mods_text(mods: u32) -> str {
+    let out: str = ""
+    for i in 0..4u64 {
+        let flag = [MOD_CONTROL, MOD_ALT, MOD_SHIFT, MOD_WIN][i]
+        if (mods & flag) != 0 {
+            if out.len() > 0 { out.push("+") }
+            out.push(["Ctrl", "Alt", "Shift", "Win"][i])
+        }
+    }
+    out
+}

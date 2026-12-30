@@ -1,0 +1,660 @@
+/// An MP3 (MPEG audio layer III) decoder, following the ISO standard and the structure of the
+/// public-domain minimp3 decoder.
+namespace loudmouth.codec
+
+/// What went wrong reading an audio file, in words for people.
+@derive(Eq, Show)
+pub struct Bad { why: str }
+
+/// A decoded file: interleaved stereo at the file's own rate.
+pub struct Pcm { data: Vec<f32>, rate: u64 }
+
+/// Reads bits, most significant first. Past the end it reads zeros.
+struct MsbBits { buf: Vec<u8>, pos: u64 = 0, limit: u64 = 0 }
+
+fn byte_at(b: [u8], i: u64) -> u32 { if i < b.len() { b[i].to_u32() } else { 0 } }
+
+/// The next 32 bits, of which at least 25 are real.
+fn MsbBits.window(b: MsbBits) -> u32 {
+    let i = b.pos >> 3
+    let shift = (b.pos & 7).to_u32()
+    let raw: [u8] = b.buf
+    let w = (byte_at(raw, i) << 24) | (byte_at(raw, i + 1) << 16) | (byte_at(raw, i + 2) << 8) | byte_at(raw, i + 3)
+    if shift == 0 { w } else { (w << shift) | (byte_at(raw, i + 4) >> (8 - shift)) }
+}
+
+fn MsbBits.get(mut b: MsbBits, n: u32) -> u32 {
+    if n == 0 { return 0 }
+    let v = b.window() >> (32 - n)
+    b.pos += n.to_u64()
+    v
+}
+
+@derive(Copy, Eq)
+struct Header { b1: u32, b2: u32, b3: u32 }
+
+fn header_at(d: [u8], i: u64) -> Option<Header> {
+    if i + 4 > d.len() || d[i] != 0xFF { return .None }
+    let h = Header { b1: d[i + 1].to_u32(), b2: d[i + 2].to_u32(), b3: d[i + 3].to_u32() }
+    let version_ok = (h.b1 & 0xF0) == 0xF0 || (h.b1 & 0xFE) == 0xE2
+    // layer III only; "free" bit rates are not supported
+    if !version_ok || ((h.b1 >> 1) & 3) != 1 || (h.b2 >> 4) == 15 || (h.b2 >> 4) == 0 || ((h.b2 >> 2) & 3) == 3 { return .None }
+    .Some(h)
+}
+
+fn Header.mpeg1(h: Header) -> bool { (h.b1 & 8) != 0 }
+fn Header.mono(h: Header) -> bool { (h.b3 & 0xC0) == 0xC0 }
+fn Header.ms(h: Header) -> bool { (h.b3 & 0xE0) == 0x60 }
+fn Header.ms_bit(h: Header) -> bool { (h.b3 & 0x20) != 0 }
+fn Header.intensity(h: Header) -> bool { !h.mono() && (h.b3 & 0xC0) == 0x40 && (h.b3 & 0x10) != 0 }
+fn Header.granules(h: Header) -> u64 { if h.mpeg1() { 2 } else { 1 } }
+fn Header.channels(h: Header) -> u64 { if h.mono() { 1 } else { 2 } }
+
+const RATES: [u64; 3] = [44100, 48000, 32000]
+const KBPS_1: [u64; 15] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]
+const KBPS_2: [u64; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]
+
+fn Header.rate(h: Header) -> u64 {
+    let base = RATES[((h.b2 >> 2) & 3).to_u64()]
+    if h.mpeg1() { base } else if (h.b1 & 0x10) != 0 { base / 2 } else { base / 4 }
+}
+
+fn Header.bytes(h: Header) -> u64 {
+    let i = (h.b2 >> 4).to_u64()
+    let kbps = if h.mpeg1() { KBPS_1[i] } else { KBPS_2[i] }
+    h.granules() * 576 * kbps * 125 / h.rate() + (if (h.b2 & 2) != 0 { 1u64 } else { 0u64 })
+}
+
+/// Which row of the scale factor band tables applies.
+fn Header.row(h: Header) -> u64 {
+    let my = ((h.b2 >> 2) & 3) + (((h.b1 >> 3) & 1) + ((h.b1 >> 4) & 1)) * 3
+    (if my == 0 { my } else { my - 1 }).to_u64()
+}
+fn Header.same_kind(a: Header, b: Header) -> bool { ((a.b1 ^ b.b1) & 0xFE) == 0 && ((a.b2 ^ b.b2) & 0x0C) == 0 }
+
+/// The side information of one channel in one granule.
+@derive(Copy)
+struct Granule {
+    length: u64 = 0, big_values: u64 = 0, gain: i64 = 0, compress: u32 = 0
+    /// The band table: 0 long, 1 short, 2 mixed.
+    bands: u64 = 0
+    long: u64 = 22, short: u64 = 0
+    block: u32 = 0, mixed: bool = false
+    tables: [u64; 3] = [0, 0, 0]
+    regions: [u32; 3] = [0, 0, 255]
+    sub_gain: [u32; 3] = [0, 0, 0]
+    preflag: bool = false, scale: u32 = 0, count1: bool = false, scfsi: u32 = 0
+}
+
+fn band(bands: u64, row: u64, i: u64) -> u64 {
+    match bands {
+        0 => (if i < 23 { SFB_LONG[row * 23 + i].to_u64() } else { 0u64 })
+        1 => (if i < 40 { SFB_SHORT[row * 40 + i].to_u64() } else { 0u64 })
+        _ => (if i < 40 { SFB_MIXED[row * 40 + i].to_u64() } else { 0u64 })
+    }
+}
+
+/// Reads the side information. Answers how far back the frame's data starts, or `None` if broken.
+fn side_info(mut b: MsbBits, h: Header, mut out: [Granule; 4]) -> Option<u64> {
+    let total = h.channels() * h.granules()
+    let begin: u64 = 0
+    let scfsi: u32 = 0
+    if h.mpeg1() {
+        begin = b.get(9).to_u64()
+        scfsi = b.get(7 + total.to_u32())
+    } else {
+        begin = (b.get(8 + total.to_u32()) >> total.to_u32()).to_u64()
+    }
+    let sum: u64 = 0
+    for i in 0..total {
+        let g = Granule {}
+        if h.mono() { scfsi = scfsi << 4 }
+        g.length = b.get(12).to_u64()
+        sum += g.length
+        g.big_values = b.get(9).to_u64()
+        if g.big_values > 288 { return .None }
+        g.gain = b.get(8).to_i64()
+        g.compress = b.get(if h.mpeg1() { 4 } else { 9 })
+        if b.get(1) == 1 {
+            g.block = b.get(2)
+            if g.block == 0 { return .None }
+            g.mixed = b.get(1) == 1
+            g.regions = [7, 255, 0]
+            if g.block == 2 {
+                scfsi = scfsi & 0x0F0F
+                if g.mixed {
+                    g.bands = 2
+                    g.long = if h.mpeg1() { 8 } else { 6 }
+                    g.short = 30
+                } else {
+                    g.regions[0] = 8
+                    g.bands = 1
+                    g.long = 0
+                    g.short = 39
+                }
+            }
+            g.tables = [b.get(5).to_u64(), b.get(5).to_u64(), 0]
+            for k in 0..3u64 { g.sub_gain[k] = b.get(3) }
+        } else {
+            for k in 0..3u64 { g.tables[k] = b.get(5).to_u64() }
+            g.regions[0] = b.get(4)
+            g.regions[1] = b.get(3)
+        }
+        g.preflag = if h.mpeg1() { b.get(1) == 1 } else { g.compress >= 500 }
+        g.scale = b.get(1)
+        g.count1 = b.get(1) == 1
+        g.scfsi = (scfsi >> 12) & 15
+        scfsi = (scfsi << 4) & 0xFFFFF
+        out[i] = g
+    }
+    if sum + b.pos > b.limit + begin * 8 { return .None }
+    .Some(begin)
+}
+
+/// y * 2^(-q/4)
+fn quarter_down(y: f32, q: i64) -> f32 { y * std.f32.exp2(-(q.to_f32()) * 0.25) }
+
+const SLEN: [u32; 16] = [0, 1, 2, 3, 12, 5, 6, 7, 9, 10, 11, 13, 14, 15, 18, 19]
+const LSF_MOD: [u32; 24] = [5, 5, 4, 4, 5, 5, 4, 1, 4, 3, 1, 1, 5, 6, 6, 1, 4, 4, 4, 1, 4, 3, 1, 1]
+const PREAMP: [u32; 10] = [1, 1, 1, 1, 2, 2, 3, 3, 3, 2]
+
+/// Reads the scale factors and turns them into one multiplier per band. `ist` keeps this
+/// channel's raw values: the next granule may reuse them, and intensity stereo needs them.
+fn scale_factors(mut b: MsbBits, h: Header, g: Granule, mut ist: [u32; 40], right: bool, mut scf: [f32; 40]) {
+    let part: u64 = (if g.short != 0 { 28u64 } else { 0u64 }) + (if g.long == 0 { 28u64 } else { 0u64 })
+    let sizes: [u32; 4] = [0, 0, 0, 0]
+    let scfsi = g.scfsi
+    if h.mpeg1() {
+        let p = SLEN[g.compress.to_u64()]
+        sizes = [p >> 2, p >> 2, p & 3, p & 3]
+    } else {
+        let is = h.intensity() && right
+        let sfc = (g.compress >> (if is { 1u32 } else { 0u32 })).to_i64()
+        let k: u64 = if is { 12 } else { 0 }
+        while sfc >= 0 && k < 24 {
+            let prod: i64 = 1
+            for j in 0..4u64 {
+                let i = 3 - j
+                let m = LSF_MOD[k + i].to_i64()
+                sizes[i] = (sfc / prod % m).to_u32()
+                prod *= m
+            }
+            sfc -= prod
+            k += 4
+        }
+        part += k
+        scfsi = 0
+    }
+    let raw: [u32; 40] = [0; 40]
+    let at: u64 = 0
+    for i in 0..4u64 {
+        let count = SCF_PARTITIONS[part + i].to_u64()
+        if count == 0 { break }
+        if h.mpeg1() && ((scfsi >> (3 - i.to_u32())) & 1) == 1 {
+            for k in at..(at + count) { raw[k] = ist[k] }
+        } else {
+            let top: u32 = if h.mpeg1() || sizes[i] == 0 { 0xFFFF } else { (1u32 << sizes[i]) - 1 }
+            for k in at..(at + count) {
+                let s = b.get(sizes[i])
+                raw[k] = s
+                ist[k] = if s == top { 255 } else { s }
+            }
+        }
+        at += count
+    }
+    for k in at..40u64 { raw[k] = 0 }
+    let shift = g.scale + 1
+    if g.short != 0 {
+        let sh = 3 - shift
+        for i in 0..g.short { raw[g.long + i] += g.sub_gain[i % 3] << sh }
+    } else if g.preflag {
+        for i in 0..10u64 { raw[11 + i] += PREAMP[i] }
+    }
+    let gain_exp = g.gain - 4 - 210 - (if h.ms() { 2i64 } else { 0i64 })
+    for i in 0..(g.long + g.short) { scf[i] = quarter_down(1.0, (raw[i] << shift).to_i64() - gain_exp) }
+}
+
+fn pow43(v: u32) -> f32 {
+    if v < 129 { return POW43[(16 + v).to_u64()] }
+    let x = v.to_f32()
+    x * std.f32.pow(x, 0.33333334)
+}
+
+/// Decodes one channel's 576 frequency lines.
+fn huffman(mut b: MsbBits, g: Granule, row: u64, scf: [f32; 40], limit: u64, mut out: [f32; 576]) {
+    for x in mut out { x = 0.0 }
+    let at: u64 = 0
+    let sfb: u64 = 0
+    let area: u64 = 0
+    let left_in_region = g.regions[0]
+    let band_left = band(g.bands, row, 0)
+    let one = scf[0]
+    let pairs = g.big_values
+    while pairs > 0 && at + 2 <= 576 {
+        if band_left == 0 {
+            sfb += 1
+            band_left = band(g.bands, row, sfb)
+            if band_left == 0 || sfb >= 40 { break }
+            one = scf[sfb]
+            if left_in_region == 0 {
+                area = std.num.min(area + 1, 2)
+                left_in_region = g.regions[area]
+            } else { left_in_region -= 1 }
+        }
+        let table = g.tables[area]
+        let book = HUFFMAN_AT[table]
+        let linbits = LINBITS[table]
+        let w: u32 = 5
+        let leaf = HUFFMAN[book + (b.window() >> 27).to_u64()]
+        while leaf < 0 {
+            b.pos += w.to_u64()
+            w = (leaf & 7).to_u32()
+            leaf = HUFFMAN[(book.to_i64() + (b.window() >> (32 - w)).to_i64() - (leaf >> 3).to_i64()).to_u64()]
+        }
+        b.pos += (leaf >> 8).to_u64()
+        let lsb: u32 = (leaf & 15).to_u32()
+        for j in 0..2u64 {
+            let v = lsb
+            if v == 15 && linbits > 0 { v += b.get(linbits) }
+            let y = pow43(v) * one
+            if v != 0 { if b.get(1) == 1 { y = -y } }
+            out[at] = y
+            at += 1
+            lsb = ((leaf >> 4) & 15).to_u32()
+        }
+        band_left -= 2
+        pairs -= 1
+        if b.pos > limit { break }
+    }
+    // the rest is in groups of four values of -1, 0 or 1
+    while at + 4 <= 576 {
+        let win = b.window()
+        let leaf = if g.count1 { COUNT1_B[(win >> 28).to_u64()] } else { COUNT1_A[(win >> 28).to_u64()] }
+        if !g.count1 && (leaf & 8) == 0 {
+            let extra = leaf & 3
+            leaf = COUNT1_A[((leaf >> 3) + (if extra == 0 { 0u32 } else { (win << 4) >> (32 - extra) })).to_u64()]
+        }
+        b.pos += (leaf & 7).to_u64()
+        if b.pos > limit { break }
+        for s in 0..4u32 {
+            if band_left == 0 {
+                sfb += 1
+                band_left = band(g.bands, row, sfb)
+                if band_left == 0 || sfb >= 40 {
+                    b.pos = limit
+                    return
+                }
+                one = scf[sfb]
+            }
+            if (leaf & (128u32 >> s)) != 0 { out[at] = if b.get(1) == 1 { -one } else { one } }
+            at += 1
+            band_left -= 1
+        }
+    }
+    b.pos = limit
+}
+
+fn mid_side(mut l: [f32; 576], mut r: [f32; 576], from: u64, to: u64) {
+    for i in from..to {
+        let a = l[i]
+        let b = r[i]
+        l[i] = a + b
+        r[i] = a - b
+    }
+}
+
+const PAN: [f32; 14] = [0.0, 1.0, 0.21132487, 0.78867513, 0.3660254, 0.6339746, 0.5, 0.5, 0.6339746, 0.3660254, 0.78867513, 0.21132487, 1.0, 0.0]
+
+fn intensity_stereo(mut l: [f32; 576], mut r: [f32; 576], mut ist: [u32; 40], g: Granule, right_compress: u32, h: Header, row: u64) {
+    let n = g.long + g.short
+    let blocks: u64 = if g.short != 0 { 3 } else { 1 }
+    let top: [i64; 3] = [-1, -1, -1]
+    let at: u64 = 0
+    for i in 0..n {
+        let w = band(g.bands, row, i)
+        for k in at..std.num.min(at + w, 576) {
+            if r[k] != 0.0 {
+                top[i % 3] = i.to_i64()
+                break
+            }
+        }
+        at += w
+    }
+    if g.long != 0 {
+        let m = std.num.max(std.num.max(top[0], top[1]), top[2])
+        top = [m, m, m]
+    }
+    for i in 0..blocks {
+        let itop = n - blocks + i
+        let prev = itop - blocks
+        ist[itop] = if top[i] >= prev.to_i64() { (if h.mpeg1() { 3u32 } else { 0u32 }) } else { ist[prev] }
+    }
+    let max_pos: u32 = if h.mpeg1() { 7 } else { 64 }
+    at = 0
+    for i in 0..n {
+        let w = band(g.bands, row, i)
+        let end = std.num.min(at + w, 576)
+        let pos = ist[i]
+        if i.to_i64() > top[i % 3] && pos < max_pos {
+            let s: f32 = if h.ms_bit() { 1.4142135 } else { 1.0 }
+            let kl: f32 = 1.0
+            let kr: f32 = 1.0
+            if h.mpeg1() {
+                kl = PAN[(2 * pos).to_u64()]
+                kr = PAN[(2 * pos + 1).to_u64()]
+            } else {
+                kr = quarter_down(1.0, (((pos + 1) >> 1) << (right_compress & 1)).to_i64())
+                if (pos & 1) == 1 {
+                    kl = kr
+                    kr = 1.0
+                }
+            }
+            for k in at..end {
+                r[k] = l[k] * kr * s
+                l[k] = l[k] * kl * s
+            }
+        } else if h.ms_bit() { mid_side(mut l, mut r, at, end) }
+        at = end
+    }
+}
+
+/// Short blocks come as three windows one after the other; the transform wants them interleaved.
+fn reorder(mut x: [f32; 576], g: Granule, row: u64, from: u64) {
+    let tmp: [f32; 576] = [0.0; 576]
+    let src = from
+    let dst: u64 = 0
+    let i = g.long
+    while i < g.long + g.short {
+        let w = band(g.bands, row, i)
+        if w == 0 || src + 3 * w > 576 { break }
+        for k in 0..w {
+            tmp[dst] = x[src + k]
+            tmp[dst + 1] = x[src + k + w]
+            tmp[dst + 2] = x[src + k + 2 * w]
+            dst += 3
+        }
+        src += 3 * w
+        i += 3
+    }
+    for k in 0..dst { x[from + k] = tmp[k] }
+}
+
+const AA_C: [f32; 8] = [0.85749293, 0.881742, 0.94962865, 0.98331459, 0.99551782, 0.99916056, 0.9998992, 0.99999316]
+const AA_S: [f32; 8] = [0.51449576, 0.47173197, 0.31337745, 0.1819132, 0.09457419, 0.04096558, 0.01419856, 0.00369997]
+
+fn antialias(mut x: [f32; 576], bands: u64) {
+    for b in 0..bands {
+        let o = b * 18
+        for i in 0..8u64 {
+            let u = x[o + 18 + i]
+            let d = x[o + 17 - i]
+            x[o + 18 + i] = u * AA_C[i] - d * AA_S[i]
+            x[o + 17 - i] = u * AA_S[i] + d * AA_C[i]
+        }
+    }
+}
+
+/// Cosine tables and windows, worked out once per file.
+struct Mp3Tables {
+    /// cos(pi/72 (2p + 19)(2m + 1)) for 36 outputs and 18 lines.
+    long: Vec<f32>
+    /// cos(pi/24 (2p + 7)(2m + 1)) for 12 outputs and 6 lines.
+    short: Vec<f32>
+    /// Four 36-sample windows: normal, start, short, stop.
+    windows: Vec<f32>
+    /// cos((2k + 1)(n + 16) pi / 64) for 64 outputs and 32 bands.
+    matrix: Vec<f32>
+}
+
+fn s36(i: u64) -> f32 { std.f64.sin(3.141592653589793 / 36.0 * (i.to_f64() + 0.5)).to_f32() }
+fn s12(i: u64) -> f32 { std.f64.sin(3.141592653589793 / 12.0 * (i.to_f64() + 0.5)).to_f32() }
+
+fn Mp3Tables.new() -> Mp3Tables {
+    let pi: f64 = 3.141592653589793
+    let t = Mp3Tables { long: [], short: [], windows: [], matrix: [] }
+    for p in 0..36u64 {
+        for m in 0..18u64 { t.long.push(std.f64.cos(pi / 72.0 * (2 * p + 19).to_f64() * (2 * m + 1).to_f64()).to_f32()) }
+    }
+    for p in 0..12u64 {
+        for m in 0..6u64 { t.short.push(std.f64.cos(pi / 24.0 * (2 * p + 7).to_f64() * (2 * m + 1).to_f64()).to_f32()) }
+    }
+    for i in 0..36u64 { t.windows.push(s36(i)) }
+    for i in 0..36u64 { t.windows.push(if i < 18 { s36(i) } else if i < 24 { 1.0 } else if i < 30 { s12(i - 18) } else { 0.0 }) }
+    for i in 0..36u64 { t.windows.push(if i < 12 { s12(i) } else { 0.0 }) }
+    for i in 0..36u64 { t.windows.push(if i < 6 { 0.0 } else if i < 12 { s12(i - 6) } else if i < 18 { 1.0 } else { s36(i) }) }
+    for n in 0..64u64 {
+        for k in 0..32u64 { t.matrix.push(std.f64.cos(pi / 64.0 * (n + 16).to_f64() * (2 * k + 1).to_f64()).to_f32()) }
+    }
+    t
+}
+
+/// What a channel remembers from one granule to the next.
+struct ChannelState {
+    overlap: Vec<f32>
+    /// The last sixteen matrixed vectors of 64.
+    v: Vec<f32>
+    at: u64 = 0
+    ist: [u32; 40] = [0; 40]
+}
+
+/// Frequency lines to 18 time samples in each of 32 bands, overlapped with the previous granule.
+fn imdct(mut x: [f32; 576], g: Granule, long_bands: u64, t: Mp3Tables, mut st: ChannelState) {
+    for band in 0..32u64 {
+        let o = band * 18
+        let time: [f32; 36] = [0.0; 36]
+        let silent = true
+        for m in 0..18u64 { if x[o + m] != 0.0 { silent = false } }
+        if !silent {
+            if g.block == 2 && band >= long_bands {
+                let w: [f32] = t.windows
+                for win in 0..3u64 {
+                    for p in 0..12u64 {
+                        let sum: f32 = 0.0
+                        for m in 0..6u64 { sum += x[o + win + 3 * m] * t.short[p * 6 + m] }
+                        time[6 + 6 * win + p] += sum * w[72 + p]
+                    }
+                }
+            } else {
+                let kind: u64 = if band < long_bands { 0 } else { g.block.to_u64() }
+                for p in 0..36u64 {
+                    let sum: f32 = 0.0
+                    for m in 0..18u64 { sum += x[o + m] * t.long[p * 18 + m] }
+                    time[p] = sum * t.windows[kind * 36 + p]
+                }
+            }
+        }
+        for i in 0..18u64 {
+            let y = time[i] + st.overlap[o + i]
+            // every other sample of every other band is upside down
+            x[o + i] = if (band & 1) == 1 && (i & 1) == 1 { -y } else { y }
+            st.overlap[o + i] = time[18 + i]
+        }
+    }
+}
+
+/// 32 band samples to 32 output samples, for each of the granule's 18 time slots.
+fn synth(x: [f32; 576], t: Mp3Tables, mut st: ChannelState, mut out: [f32; 576]) {
+    let bands: [f32; 32] = [0.0; 32]
+    for slot in 0..18u64 {
+        for k in 0..32u64 { bands[k] = x[k * 18 + slot] }
+        st.at = (st.at + 15) & 15
+        let base = st.at * 64
+        for n in 0..64u64 {
+            let sum: f32 = 0.0
+            let r: [f32] = t.matrix.view_of()[(n * 32)..(n * 32 + 32)]
+            for k in 0..32u64 { sum += r[k] * bands[k] }
+            st.v[base + n] = sum
+        }
+        for j in 0..32u64 {
+            let sum: f32 = 0.0
+            for i in 0..8u64 {
+                let a = ((st.at + 2 * i) & 15) * 64
+                let b = ((st.at + 2 * i + 1) & 15) * 64
+                sum += st.v[a + j] * WINDOW[i * 64 + j] + st.v[b + 32 + j] * WINDOW[i * 64 + 32 + j]
+            }
+            out[slot * 32 + j] = sum * 0.000030517578
+        }
+    }
+}
+
+/// Skips an ID3v2 tag at the start of the file.
+fn after_id3(d: [u8]) -> u64 {
+    if d.len() < 10 || d[0] != 0x49 || d[1] != 0x44 || d[2] != 0x33 { return 0 }
+    let size = ((d[6] & 0x7F).to_u64() << 21) | ((d[7] & 0x7F).to_u64() << 14) | ((d[8] & 0x7F).to_u64() << 7) | (d[9] & 0x7F).to_u64()
+    10 + size + (if (d[5] & 0x10) != 0 { 10u64 } else { 0u64 })
+}
+
+/// The next frame at or after `from`, confirmed by the frame that follows it.
+fn next_frame(d: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i + 4 <= d.len() {
+        if header_at(d, i) is .Some(h) {
+            let next = i + h.bytes()
+            if next + 4 > d.len() { return .Some(i) }
+            if header_at(d, next) is .Some(n) { if h.same_kind(n) { return .Some(i) } }
+        }
+        i += 1
+    }
+    .None
+}
+
+fn be32(d: [u8], i: u64) -> u64 {
+    (byte_at(d, i).to_u64() << 24) | (byte_at(d, i + 1).to_u64() << 16) | (byte_at(d, i + 2).to_u64() << 8) | byte_at(d, i + 3).to_u64()
+}
+
+/// What the "Xing"/"Info" frame many encoders put first says.
+@derive(Copy)
+struct Info { found: bool = false, frames: u64 = 0, delay: u64 = 0, padding: u64 = 0 }
+
+fn info_frame(d: [u8], at: u64, h: Header) -> Info {
+    let side: u64 = if h.mpeg1() { (if h.mono() { 17u64 } else { 32u64 }) } else { (if h.mono() { 9u64 } else { 17u64 }) }
+    let i = at + 4 + side
+    let tag = be32(d, i)
+    if tag != 0x58696E67 && tag != 0x496E666F { return Info {} }
+    let flags = be32(d, i + 4)
+    let info = Info { found: true }
+    let p = i + 8
+    if (flags & 1) != 0 {
+        info.frames = be32(d, p)
+        p += 4
+    }
+    if (flags & 2) != 0 { p += 4 }
+    if (flags & 4) != 0 { p += 100 }
+    if (flags & 8) != 0 { p += 4 }
+    // the encoder's own tag says how much silence it added at either end
+    if byte_at(d, p) != 0 {
+        let gaps = (byte_at(d, p + 21).to_u64() << 16) | (byte_at(d, p + 22).to_u64() << 8) | byte_at(d, p + 23).to_u64()
+        info.delay = gaps >> 12
+        info.padding = gaps & 0xFFF
+    }
+    info
+}
+
+/// The length in seconds, from the headers alone.
+pub fn mp3_seconds(d: [u8]) -> Option<f64> {
+    let .Some(first) = next_frame(d, after_id3(d)) else { return .None }
+    let .Some(h) = header_at(d, first) else { return .None }
+    let info = info_frame(d, first, h)
+    let per_frame = (h.granules() * 576).to_f64() / h.rate().to_f64()
+    if info.frames > 0 { return .Some(info.frames.to_f64() * per_frame) }
+    let frames: u64 = 0
+    let at = first
+    while header_at(d, at) is .Some(x) {
+        frames += 1
+        at += x.bytes()
+    }
+    .Some(frames.to_f64() * per_frame)
+}
+
+pub fn decode_mp3(d: [u8]) -> Pcm fails { Bad } {
+    let .Some(first) = next_frame(d, after_id3(d)) else { fail Bad { why: "it isn't an MP3 file" } }
+    let .Some(h0) = header_at(d, first) else { fail Bad { why: "it isn't an MP3 file" } }
+    let info = info_frame(d, first, h0)
+    let at = if info.found { first + h0.bytes() } else { first }
+    let t = Mp3Tables.new()
+    let states: Vec<ChannelState> = []
+    for _ in 0..2u64 { states.push(ChannelState { overlap: Vec.filled(576, 0.0), v: Vec.filled(1024, 0.0) }) }
+    let out: Vec<f32> = Vec.with_capacity(d.len().saturating_sub(at) / h0.bytes() * 2304 + 4608)
+    let reservoir: Vec<u8> = []
+    let lost: u64 = 0
+    while at + 4 <= d.len() {
+        let .Some(h) = header_at(d, at) else {
+            // garbage between frames: look for the next one
+            let .Some(next) = next_frame(d, at + 1) else { break }
+            at = next
+            continue
+        }
+        let size = h.bytes()
+        if at + size > d.len() { break }
+        let side: u64 = if h.mpeg1() { (if h.mono() { 17u64 } else { 32u64 }) } else { (if h.mono() { 9u64 } else { 17u64 }) }
+        let head: u64 = 4 + (if (h.b1 & 1) == 0 { 2u64 } else { 0u64 })
+        let bits = MsbBits { buf: d[(at + head)..(at + size)].to_vec(), limit: (size - head) * 8 }
+        let gr: [Granule; 4] = [Granule {}; 4]
+        let begin = side_info(mut bits, h, mut gr)
+        let main: [u8] = d[std.num.min(at + head + side, at + size)..(at + size)]
+        at += size
+        let ready = false
+        let data = MsbBits { buf: [] }
+        if begin is .Some(back) {
+            if back <= reservoir.len() {
+                data.buf = reservoir.slice(reservoir.len() - back, reservoir.len())
+                data.buf.push_bytes(main)
+                data.limit = data.buf.len() * 8
+                ready = true
+            }
+        }
+        reservoir.push_bytes(main)
+        if reservoir.len() > 2048 { reservoir = reservoir.slice(reservoir.len() - 1024, reservoir.len()) }
+        let nch = h.channels()
+        let row = h.row()
+        for gi in 0..h.granules() {
+            let l: [f32; 576] = [0.0; 576]
+            let r: [f32; 576] = [0.0; 576]
+            let g0 = gr[gi * nch]
+            let g1 = gr[gi * nch + nch - 1]
+            if ready {
+                let scf: [f32; 40] = [0.0; 40]
+                let limit = data.pos + g0.length
+                scale_factors(mut data, h, g0, mut states[0].ist, false, mut scf)
+                huffman(mut data, g0, row, scf, limit, mut l)
+                if nch == 2 {
+                    limit = data.pos + g1.length
+                    scale_factors(mut data, h, g1, mut states[1].ist, true, mut scf)
+                    huffman(mut data, g1, row, scf, limit, mut r)
+                    if h.intensity() { intensity_stereo(mut l, mut r, mut states[1].ist, g0, g1.compress, h, row) }
+                    else if h.ms() { mid_side(mut l, mut r, 0, 576) }
+                }
+            } else { lost += 1 }
+            let pl: [f32; 576] = [0.0; 576]
+            let pr: [f32; 576] = [0.0; 576]
+            finish(mut l, g0, h, row, t, mut states[0], mut pl)
+            if nch == 2 { finish(mut r, g1, h, row, t, mut states[1], mut pr) }
+            for i in 0..576u64 {
+                out.push(pl[i])
+                out.push(if nch == 2 { pr[i] } else { pl[i] })
+            }
+        }
+    }
+    if out.len() == 0 { fail Bad { why: "the file contains no audio" } }
+    // the encoder's delay, plus the 529 samples this kind of decoder adds
+    let frames = out.len() / 2
+    let skip = if info.delay > 0 { std.num.min(info.delay + 529, frames) } else { 0 }
+    let keep = if info.delay > 0 { frames - skip - std.num.min(info.padding.saturating_sub(529), frames - skip) } else { frames }
+    let pcm = if skip > 0 || keep < frames { out.slice(skip * 2, (skip + keep) * 2) } else { move out }
+    Pcm { data: pcm, rate: h0.rate() }
+}
+
+/// From frequency lines to samples.
+fn finish(mut x: [f32; 576], g: Granule, h: Header, row: u64, t: Mp3Tables, mut st: ChannelState, mut out: [f32; 576]) {
+    // 8 kHz files keep twice as many long bands in mixed blocks
+    let long_bands: u64 = if g.mixed && g.block == 2 { (if row == 1 && !h.mpeg1() && (h.b1 & 0x10) == 0 { 4u64 } else { 2u64 }) } else { 0 }
+    let aliased: u64 = 31
+    if g.short != 0 {
+        aliased = if long_bands > 0 { long_bands - 1 } else { 0 }
+        reorder(mut x, g, row, long_bands * 18)
+    }
+    antialias(mut x, aliased)
+    let imdct_long: u64 = if g.block == 2 { long_bands } else if g.mixed { 2 } else { 0 }
+    imdct(mut x, g, imdct_long, t, mut st)
+    synth(x, t, mut st, mut out)
+}

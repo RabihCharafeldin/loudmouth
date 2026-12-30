@@ -1,0 +1,253 @@
+/// The voice changer page: the voice in use with its sliders, quick switching in games, and
+/// every voice by group.
+namespace loudmouth.ui
+
+const V_ICON: Font = Font { size: 26.0, icon: true }
+const V_ICON_TILE: Font = Font { size: 21.0, icon: true }
+const V_STAR: Font = Font { size: 13.0, icon: true }
+
+/// The right-hand end of the tab row: the on/off hotkey and switch.
+fn voice_switch(mut a: loudmouth.app.App, mut u: Ui, x: f32, cy: f32) needs { loudmouth.win.Win } {
+    let on = a.cfg.voice.enabled
+    if u.switch(id("voice-switch"), x, cy, on, GOOD) {
+        a.cfg.voice.enabled = !on
+        a.voice_changed()
+    }
+    let r = u.text_right(x - 48.0, cy, BODY_BOLD, if on { "On" } else { "Off" }, if on { GOOD } else { MUTED }) - 24.0
+    let hk = a.cfg.voice_hotkey
+    if hk.is_some() {
+        let (clear, left) = u.pill_right(id("vh-clear"), r, cy, I_X, "", PLAIN.small())
+        u.hint(box(left, cy - 15.0, 30.0, 30.0), "Remove the on/off hotkey")
+        if clear { a.assign(.VoiceToggle, .None) }
+        r = left - 8.0
+    }
+    let (set, left) = u.pill_right(id("vh-set"), r, cy, "", if hk.is_some() { "Change" } else { "Set hotkey" }, PLAIN.small())
+    if set { a.capture(.VoiceToggle, "to switch the voice changer on and off", false) }
+    r = left - 8.0
+    if hk is .Some(k) {
+        let t = loudmouth.win.hotkey_text(k)
+        r -= u.width(SMALL_BOLD, t) + 20.0
+        let _ = u.chip(r, cy, t, TEXT, TILE, 10.0, 26.0)
+        r -= 8.0
+    }
+    let _ = u.text_right(r, cy, SMALL, "On/off hotkey", MUTED)
+}
+
+fn voice_page(mut a: loudmouth.app.App, mut u: Ui, x: f32, y: f32, w: f32) -> f32 needs { loudmouth.win.Win } {
+    let at = y
+    at += notice(mut a, mut u, x, at, w)
+    at += current_voice(mut a, mut u, x, at, w) + 12.0
+    at += quick_switch(mut a, mut u, x, at, w) + 20.0
+    for c in loudmouth.voice.CATEGORIES { at += voice_group(mut a, mut u, x, at, w, c) + 22.0 }
+    at - y
+}
+
+fn notice(mut a: loudmouth.app.App, mut u: Ui, x: f32, y: f32, w: f32) -> f32 needs { loudmouth.win.Win } {
+    let text = ""
+    let button = false
+    if !a.mic_open {
+        text = "The voice changer works on your microphone on its way to the virtual cable. Pick both in the audio setup."
+        button = !a.settings_open
+    } else if !a.cfg.mic_on { text = "Your mic is switched off, so nobody hears your voice. Turn on “Mic on” above." }
+    if text.len() == 0 { return 0.0 }
+    let b = box(x, y, w, 46.0)
+    u.canvas.round(b, 10.0, blend(SURFACE, WARN, 0.10), 1.0)
+    let e = u.text(x + 14.0, b.cy(), ICON_SMALL, I_WARNING, WARN) + 8.0
+    u.text_cut(e, b.cy(), w - 180.0, SMALL, text, TEXT)
+    if button {
+        let (go, _) = u.pill_right(id("notice-setup"), b.right() - 10.0, b.cy(), I_GEAR_SIX, "Audio setup", PLAIN.small())
+        if go { a.settings_open = true }
+    }
+    58.0
+}
+
+fn semitones(n: i64) -> str { "${if n > 0 { "+" } else { "" }}$n semitone${if n == 1 || n == -1 { "" } else { "s" }}" }
+
+/// A slider with its name and value above it.
+fn named_slider(mut u: Ui, who: str, x: f32, y: f32, w: f32, label: str, shown: str, value: i64, min: i64, max: i64, notch: i64, step: i64, color: u32) -> i64 needs { loudmouth.win.Win } {
+    let _ = u.text(x, y + 9.0, BODY_BOLD, label, TEXT)
+    let _ = u.text_right(x + w, y + 9.0, SMALL, shown, MUTED)
+    u.slider(id(who), x - 10.0, y + 17.0, w + 20.0, value, min, max, notch, step, color)
+}
+
+fn current_voice(mut a: loudmouth.app.App, mut u: Ui, x: f32, y: f32, w: f32) -> f32 needs { loudmouth.win.Win } {
+    let v = a.voices[a.preset()].clone()
+    let custom = v.id == loudmouth.voice.CUSTOM
+    let tall: f32 = if custom { 86.0 + 5.0 * 52.0 + 44.0 } else { 86.0 + 62.0 }
+    let color = TILE_COLORS[v.category.color_index()]
+    let on = a.cfg.voice.enabled
+    u.canvas.round(box(x, y, w, tall), 18.0, CARD, 1.0)
+    let l = x + 18.0
+    let r = x + w - 18.0
+    let mark = box(l, y + 18.0, 52.0, 52.0)
+    u.canvas.round(mark, 14.0, if on { color } else { blend(CARD, color, 0.25) }, 1.0)
+    u.text_mid(mark.cx(), mark.cy(), V_ICON, v.icon, if on { WHITE } else { color })
+    let e = u.text(l + 66.0, y + 33.0, H2, v.name, TEXT) + 10.0
+    let _ = u.chip(e, y + 34.0, if on { "ON" } else { "OFF" }, if on { GOOD } else { DIM }, blend(CARD, if on { GOOD } else { DIM }, 0.18), 7.0, 20.0)
+    u.text_cut(l + 66.0, y + 57.0, w - 300.0, SMALL, v.blurb, MUTED)
+    let hear = a.cfg.voice.hear
+    if u.switch(id("hear"), r, y + 44.0, hear, ACCENT) {
+        a.cfg.voice.hear = !hear
+        a.save_soon()
+    }
+    let left = u.text_right(r - 50.0, y + 44.0, BODY, "Hear yourself", TEXT)
+    let ear = u.text_right(left - 8.0, y + 44.0, ICON_SMALL, I_HEADPHONES, MUTED)
+    u.hint(box(ear, y + 30.0, r - ear, 28.0), "Plays your voice in your headphones, as others hear it. Use headphones, not speakers, or it will echo.")
+
+    let at = y + 86.0
+    let inner = w - 36.0
+    if custom {
+        let cw = (inner - 56.0) / 3.0
+        for i in 0..14u64 {
+            let min = loudmouth.voice.custom_min(i)
+            let max = loudmouth.voice.custom_max(i)
+            let now = a.cfg.voice.custom[i]
+            let shown = if min < 0 { (if now == 0 { "normal" } else { semitones(now) }) } else { "$now%" }
+            let new = named_slider(mut u, "custom-$i", l + (i % 3).to_f32() * (cw + 28.0), at + (i / 3).to_f32() * 52.0, cw, loudmouth.voice.CUSTOM_LABELS[i], shown, now, min, max, if min < 0 { 0 } else { -1 }, if min < 0 { 1 } else { 5 }, color)
+            if new != now {
+                a.cfg.voice.custom[i] = new
+                a.voice_changed()
+            }
+        }
+        let cy = y + tall - 32.0
+        let _ = u.text(l, cy, SMALL, "Mix and match: every slider stacks with the others.", DIM)
+        let (over, _) = u.pill_right(id("custom-reset"), r, cy, I_ARROW_COUNTER_CLOCKWISE, "Start over", PLAIN.small())
+        if over {
+            a.cfg.voice.custom = loudmouth.voice.CUSTOM_START
+            a.voice_changed()
+        }
+        return tall
+    }
+    let t = a.cfg.voice.tweak(v.id)
+    let before = t
+    let cw = std.f32.max((inner - 3.0 * 28.0 - 96.0) / 3.0, 130.0)
+    t.pitch = named_slider(mut u, "tweak-pitch", l, at, cw, "Pitch", if t.pitch == 0 { "as designed" } else { semitones(t.pitch) }, t.pitch, -12, 12, 0, 1, color)
+    t.size = named_slider(mut u, "tweak-size", l + cw + 28.0, at, cw, "Size", if t.size == 0 { "as designed" } else if t.size > 0 { "smaller +${t.size}" } else { "bigger ${t.size}" }, t.size, -12, 12, 0, 1, color)
+    t.effects = named_slider(mut u, "tweak-effects", l + 2.0 * (cw + 28.0), at, cw, "Effect strength", "${t.effects}%", t.effects, 0, 200, 100, 5, color)
+    let plain = t == loudmouth.voice.Tweak {}
+    let (reset, _) = u.pill_right(id("tweak-reset"), r, at + 22.0, I_ARROW_COUNTER_CLOCKWISE, "Reset", if plain { Look { fg: DIM, ..PLAIN.small() } } else { PLAIN.small() })
+    if reset { t = loudmouth.voice.Tweak {} }
+    if t != before {
+        a.cfg.voice.set_tweak(v.id, t)
+        a.voice_changed()
+    }
+    tall
+}
+
+/// Switching voices without leaving the game.
+fn quick_switch(mut a: loudmouth.app.App, mut u: Ui, x: f32, y: f32, w: f32) -> f32 needs { loudmouth.win.Win } {
+    let stars = a.cfg.voice_favorites.len()
+    let which = if stars == 0 { "Next and previous step through every voice. Right-click a voice and star it to step through just your favourites." }
+        else if stars == 1 { "Next and previous step through your 1 starred voice. Right-click more voices to star them." }
+        else { "Next and previous step through your $stars starred voices, in the order you starred them." }
+    let help = "$which The card can't draw over a game in exclusive fullscreen: use borderless or windowed mode."
+    let inner = w - 36.0
+    // the three hotkeys wrap onto a second row when the window is narrow
+    let names: [str; 3] = ["Next voice", "Previous voice", "Show list"]
+    let keys: [Option<loudmouth.app.Hotkey>; 3] = [a.cfg.voice_next_hotkey, a.cfg.voice_prev_hotkey, a.cfg.overlay_hotkey]
+    let widths: [f32; 3] = [0.0, 0.0, 0.0]
+    for i in 0..3u64 {
+        let t = if keys[i] is .Some(k) { loudmouth.win.hotkey_text(k) } else { "none" }
+        widths[i] = u.width(SMALL, names[i]) + 8.0 + u.width(SMALL_BOLD, t) + 20.0 + 8.0 + u.pill_width("", if keys[i].is_some() { "Change" } else { "Set" }, PLAIN.small()) + (if keys[i].is_some() { 38.0 } else { 0.0 })
+    }
+    let rows: f32 = if widths[0] + widths[1] + widths[2] + 48.0 > inner { 2.0 } else { 1.0 }
+    let tall = 18.0 + 30.0 + 12.0 + rows * 38.0 - 8.0 + 10.0 + u.para_height(inner, SMALL, help) + 16.0
+    u.canvas.round(box(x, y, w, tall), 18.0, CARD, 1.0)
+    let l = x + 18.0
+    let r = x + w - 18.0
+    let cy = y + 33.0
+    let e = u.text(l, cy, ICON_SMALL, I_GAME_CONTROLLER, ACCENT)
+    let _ = u.text(e + 8.0, cy, BODY_BOLD, "In-game quick switch", TEXT)
+    let (try_it, x1) = u.pill_right(id("card-test"), r, cy, I_PLAY, "Test", PLAIN.small())
+    u.hint(box(x1, cy - 15.0, r - x1, 30.0), "Shows the card for a few seconds, where it will appear in game")
+    if try_it {
+        a.list_open = false
+        a.card = .Some(a.make_card(true, 3500))
+    }
+    let corner = u.combo(id("corner"), box(x1 - 142.0, cy - 15.0, 134.0, 30.0), loudmouth.app.CORNER_TITLES[a.cfg.overlay_corner.index()], loudmouth.app.CORNER_TITLES)
+    if corner is .Some(i) {
+        a.cfg.overlay_corner = loudmouth.app.CORNERS[i]
+        a.save_soon()
+    }
+    if u.switch(id("card-on"), x1 - 154.0, cy, a.cfg.overlay_on, ACCENT) {
+        a.cfg.overlay_on = !a.cfg.overlay_on
+        a.save_soon()
+    }
+    let _ = u.text_right(x1 - 202.0, cy, SMALL, "Show card in game", MUTED)
+
+    let at = y + 60.0
+    let left = l
+    for i in 0..3u64 {
+        if left > l && left + widths[i] > r {
+            left = l
+            at += 38.0
+        }
+        let c = at + 15.0
+        let target: loudmouth.app.Target = if i == 0 { .VoiceNext } else if i == 1 { .VoicePrevious } else { .VoiceList }
+        let e = u.text(left, c, SMALL, names[i], MUTED) + 8.0
+        e = u.chip(e, c, if keys[i] is .Some(k) { loudmouth.win.hotkey_text(k) } else { "none" }, if keys[i].is_some() { TEXT } else { DIM }, TILE, 10.0, 26.0) + 8.0
+        let label = if keys[i].is_some() { "Change" } else { "Set" }
+        if u.pill(id("quick-set-$i"), e, c, "", label, PLAIN.small()) { a.capture(target, ["to step to the next voice", "to step to the previous voice", "to show or hide the voice list in game"][i], false) }
+        e += u.pill_width("", label, PLAIN.small()) + 8.0
+        if keys[i].is_some() {
+            u.hint(box(e, c - 15.0, 30.0, 30.0), "Remove this hotkey")
+            if u.pill(id("quick-clear-$i"), e, c, I_X, "", PLAIN.small()) { a.assign(target, .None) }
+        }
+        left += widths[i] + 24.0
+    }
+    let _ = u.para(l, at + 40.0, inner, SMALL, help, DIM)
+    tall
+}
+
+const V_H: f32 = 68.0
+const V_GAP: f32 = 12.0
+
+fn voice_group(mut a: loudmouth.app.App, mut u: Ui, x: f32, y: f32, w: f32, c: loudmouth.voice.Category) -> f32 needs { loudmouth.win.Win } {
+    let mine: Vec<u64> = []
+    for i in 0..a.voices.len() { if a.voices[i].category == c { mine.push(i) } }
+    let cols = std.num.max(((w + V_GAP) / (210.0 + V_GAP)).to_u64(), 1)
+    let rows = (mine.len() + cols - 1) / cols
+    let tall = 26.0 + rows.to_f32() * (V_H + V_GAP) - V_GAP
+    if !u.canvas.visible(box(x, y, w, tall)) { return tall }
+    let e = u.text(x, y + 9.0, BODY_BOLD, c.title(), MUTED)
+    let _ = u.text(e + 8.0, y + 9.0, SMALL, "${mine.len()}", DIM)
+    let tw = (w - (cols - 1).to_f32() * V_GAP) / cols.to_f32()
+    for k in 0..mine.len() {
+        let b = box(x + (k % cols).to_f32() * (tw + V_GAP), y + 26.0 + (k / cols).to_f32() * (V_H + V_GAP), tw, V_H)
+        if u.canvas.visible(b) { voice_tile(mut a, mut u, mine[k], b) }
+    }
+    tall
+}
+
+fn voice_tile(mut a: loudmouth.app.App, mut u: Ui, i: u64, b: Box) needs { loudmouth.win.Win } {
+    let v = a.voices[i].clone()
+    let hit = u.hit(id("voice ${v.id}"), b)
+    if hit.hovered { u.cursor = HAND }
+    if hit.clicked { a.use_voice(v.id) }
+    if hit.right { a.popup = .Voice { id: v.id.clone(), x: u.mx, y: u.my } }
+    let color = TILE_COLORS[v.category.color_index()]
+    let chosen = a.cfg.voice.preset == v.id
+    let live = chosen && a.cfg.voice.enabled
+    let fill = if live { blend(TILE, color, 0.2) } else if chosen { blend(TILE, color, 0.08) } else if hit.hovered { TILE_HOVER } else { TILE }
+    let line = if live { color } else if chosen { blend(TILE, color, 0.6) } else { fill }
+    u.canvas.bordered(b, 14.0, fill, line, 2.0)
+    let mark = box(b.x + 14.0, b.cy() - 20.0, 40.0, 40.0)
+    u.canvas.round(mark, 11.0, if live { color } else { blend(TILE, color, 0.22) }, 1.0)
+    u.text_mid(mark.cx(), mark.cy(), V_ICON_TILE, v.icon, if live { WHITE } else { color })
+    let starred = a.starred(v.id)
+    let l = b.x + 64.0
+    let tw = b.right() - l - 14.0
+    u.text_cut(l, b.y + 23.0, tw - (if live { 16.0 } else { 0.0 }) - (if starred { 18.0 } else { 0.0 }), TILE_FONT, v.name, TEXT)
+    if live { u.canvas.circle(b.right() - 16.0, b.y + 16.0, 4.5, GOOD, 1.0) }
+    if starred { u.text_mid(b.right() - (if live { 34.0 } else { 16.0 }), b.y + 16.0, V_STAR, I_STAR, WARN) }
+    // the hotkey sits at the end of the second line, and the description gives way to it
+    let room = tw
+    if a.voice_key(v.id) is .Some(k) {
+        let t = loudmouth.win.hotkey_text(k)
+        let kw = u.width(SMALL_BOLD, t) + 14.0
+        let _ = u.chip(b.right() - 10.0 - kw, b.y + 45.0, t, blend(color, TEXT, 0.55), BG, 7.0, 20.0)
+        room -= kw + 2.0
+    }
+    let changed = a.cfg.voice.tweak(v.id) != loudmouth.voice.Tweak {}
+    u.text_cut(l, b.y + 45.0, room, SMALL, if v.id == loudmouth.voice.CUSTOM { "Your own mix" } else if changed { "Adjusted" } else { v.blurb }, DIM)
+}

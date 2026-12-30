@@ -1,0 +1,271 @@
+/// What a voice does to the sound, and the settings people can change.
+namespace loudmouth.voice
+
+/// Everything the voice chain needs to know, in DSP terms. Mix amounts are 0..1. As it stands it
+/// leaves the voice untouched.
+@derive(Copy, Eq)
+pub struct Params {
+    /// Which voice this is, so the chain knows when to crossfade to a different one.
+    id: u32 = 0
+    /// Semitones up (or down when negative).
+    pitch: f32 = 0.0
+    /// How big the speaker sounds, in semitones: positive is smaller (a chipmunk's throat),
+    /// negative bigger (a giant's). Moving it with `pitch` is the plain "sped up" sound.
+    formant: f32 = 0.0
+    /// How much the pitch moves as you speak: 1 as spoken, 0 a monotone, 2 twice as lively,
+    /// negative upside down.
+    intonation: f32 = 1.0
+    /// A fixed pitch in Hz to speak around instead of your own (0 = your own).
+    centre_hz: f32 = 0.0
+    /// Notes the pitch snaps to, the auto-tune sound (see `SCALE_MAJOR` and friends; 0 = free).
+    scale: u32 = 0
+    /// How often the voice cracks into a squeak, 0..1.
+    crack: f32 = 0.0
+    /// A slow drunken wander of the pitch, semitones either way.
+    drift: f32 = 0.0
+    /// Two extra voices at other pitches: semitones and level.
+    harm1: f32 = 0.0, harm1_level: f32 = 0.0
+    harm2: f32 = 0.0, harm2_level: f32 = 0.0
+    /// Pitch wobble, semitones either way, and its speed.
+    vibrato: f32 = 0.0, vibrato_hz: f32 = 5.0
+    /// The robot buzz: how much of it, and its pitch.
+    robot: f32 = 0.0, robot_hz: f32 = 110.0
+    whisper: f32 = 0.0
+    /// The singing-synth vocoder: how much, its lowest note in Hz (0 = follow your own pitch)
+    /// and which chord (see `CHORDS`).
+    vocoder: f32 = 0.0, vocoder_hz: f32 = 0.0
+    vocoder_chord: u64 = 0
+    /// The "lagging connection" stutter: how often syllables get stuck, 0..1.
+    glitch: f32 = 0.0
+    /// Wah-wah: how much, and its wobble speed in Hz (0 = each word opens it).
+    wah: f32 = 0.0, wah_hz: f32 = 0.0
+    /// Ring modulation: metallic, "alien" sidebands.
+    ring: f32 = 0.0, ring_hz: f32 = 30.0
+    /// Distortion, 0..1.
+    drive: f32 = 0.0
+    /// Bit depth (0 = untouched) and sample-and-hold length (1 = untouched).
+    crush_bits: f32 = 0.0, crush_every: f32 = 1.0
+    /// Radio hiss and old-record pops while talking, and the "kssh" / beep when you stop.
+    hiss: f32 = 0.0, crackle: f32 = 0.0
+    squelch: bool = false
+    beep: bool = false
+    /// Band limits in Hz (0 = none). `steep` doubles the slopes, like a real radio.
+    highpass: f32 = 0.0, lowpass: f32 = 0.0
+    steep: bool = false
+    /// A resonance: centre, boost in dB and width.
+    peak_hz: f32 = 1000.0, peak_db: f32 = 0.0, peak_q: f32 = 1.0
+    /// Bass below 250 Hz and treble above 4 kHz, in dB.
+    bass_db: f32 = 0.0, treble_db: f32 = 0.0
+    /// Chorus / flanger: level, base delay and swing in ms, speed, and feedback.
+    chorus: f32 = 0.0, chorus_ms: f32 = 12.0, chorus_depth_ms: f32 = 3.0, chorus_hz: f32 = 0.8, chorus_feedback: f32 = 0.0
+    /// Volume wobble and its speed.
+    tremolo: f32 = 0.0, tremolo_hz: f32 = 6.0
+    echo: f32 = 0.0, echo_ms: f32 = 300.0, echo_feedback: f32 = 0.35
+    reverb: f32 = 0.0, reverb_size: f32 = 0.5, reverb_damp: f32 = 0.3, predelay_ms: f32 = 10.0
+    /// Silences room noise between words (heavy distortion would make it loud).
+    gate: bool = false
+}
+
+/// The voice's pitch or size is changed (the grain shifter is needed).
+pub fn Params.reshapes_pitch(p: Params) -> bool {
+    p.pitch != 0.0 || p.formant != 0.0 || std.f32.abs(p.intonation - 1.0) > 0.000001
+        || p.centre_hz > 0.0 || p.scale != 0 || p.crack > 0.0 || p.drift > 0.0
+}
+
+/// Something needs to know the pitch you are speaking at.
+pub fn Params.listens_for_pitch(p: Params) -> bool {
+    p.reshapes_pitch() || (p.vocoder > 0.0 && p.vocoder_hz <= 0.0)
+}
+
+/// Which building blocks are switched on. Turning one on or off needs a crossfade; changing how
+/// much of something is used doesn't.
+pub fn Params.layout(p: Params) -> u32 {
+    let flags: [bool; 19] = [
+        p.reshapes_pitch(), p.listens_for_pitch(), p.vocoder > 0.0, p.glitch > 0.0, p.wah > 0.0,
+        p.harm1_level > 0.0, p.harm2_level > 0.0, p.vibrato > 0.0, p.robot > 0.0, p.whisper > 0.0,
+        p.ring > 0.0, p.drive > 0.0, p.crush_bits >= 1.0 || p.crush_every > 1.0,
+        p.hiss > 0.0 || p.crackle > 0.0 || p.squelch || p.beep,
+        p.chorus > 0.0, p.tremolo > 0.0, p.echo > 0.0, p.reverb > 0.0, p.gate,
+    ]
+    let bits: u32 = 0
+    for on in flags { bits = (bits << 1) | (if on { 1u32 } else { 0u32 }) }
+    bits
+}
+
+/// Scales every effect level by `k` (1 = as designed), leaving pitch and filters alone.
+fn Params.scaled(p: Params, k: f32) -> Params {
+    let q = Params {
+        intonation: std.f32.clamp(1.0 + (p.intonation - 1.0) * k, -2.0, 3.0)
+        drift: std.f32.clamp(p.drift * k, 0.0, 6.0)
+        vibrato: std.f32.clamp(p.vibrato * k, 0.0, 3.0)
+        crack: unit(p.crack * k), vocoder: unit(p.vocoder * k), glitch: unit(p.glitch * k), wah: unit(p.wah * k)
+        crackle: unit(p.crackle * k), harm1_level: unit(p.harm1_level * k), harm2_level: unit(p.harm2_level * k)
+        robot: unit(p.robot * k), whisper: unit(p.whisper * k), ring: unit(p.ring * k), drive: unit(p.drive * k)
+        hiss: unit(p.hiss * k), chorus: unit(p.chorus * k), tremolo: unit(p.tremolo * k), echo: unit(p.echo * k)
+        reverb: unit(p.reverb * k)
+        ..p
+    }
+    if k > 0.0 { q } else {
+        Params { scale: 0, centre_hz: 0.0, crush_bits: 0.0, crush_every: 1.0, squelch: false, beep: false, ..q }
+    }
+}
+
+pub fn unit(x: f32) -> f32 { std.f32.clamp(x, 0.0, 1.0) }
+
+@derive(Copy, Eq)
+pub enum Category { Characters, People, Creatures, SciFi, Musical, Trolls, Games, Radio, Fun }
+
+pub const CATEGORIES: [Category; 9] = [.Characters, .People, .Creatures, .SciFi, .Musical, .Trolls, .Games, .Radio, .Fun]
+
+/// Which of the app's tile colours this group uses.
+pub fn Category.color_index(c: Category) -> u64 {
+    match c {
+        .Characters => 1, .People => 6, .Creatures => 2, .SciFi => 5, .Musical => 7
+        .Trolls => 8, .Games => 4, .Radio => 3, .Fun => 9
+    }
+}
+
+pub fn Category.title(c: Category) -> str {
+    match c {
+        .Characters => "Characters", .People => "People", .Creatures => "Creatures & monsters", .SciFi => "Sci-fi & robots"
+        .Musical => "Musical", .Trolls => "Trolls & memes", .Games => "Game voices", .Radio => "Radio & places", .Fun => "Just for fun"
+    }
+}
+
+pub struct Preset {
+    id: str
+    name: str
+    blurb: str
+    category: Category
+    /// A Phosphor icon.
+    icon: str
+    params: Params
+}
+
+/// The id of the voice built from the Custom sliders.
+pub const CUSTOM: str = "custom"
+
+/// Where a voice is in the list; the first voice for an id that no longer exists.
+pub fn index_of(voices: [Preset], id: str) -> u64 {
+    for i in 0..voices.len() { if voices[i].id == id { return i } }
+    0
+}
+
+pub fn exists(voices: [Preset], id: str) -> bool { voices.len() > 0 && voices[index_of(voices, id)].id == id }
+
+/// The sliders every built-in voice has.
+@derive(Copy, Eq)
+pub struct Tweak {
+    /// Semitones added to the voice's own pitch, -12..=12.
+    pitch: i64 = 0
+    /// Effect strength in percent, 0..=200 (100 = as designed).
+    effects: i64 = 100
+    /// Semitones added to the voice's size (formants), -12..=12: up is smaller, down is bigger.
+    size: i64 = 0
+}
+
+/// The Custom voice's sliders, in the order they are shown: its key in the settings file, its
+/// label, and whether it runs -12..12 semitones instead of 0..100 %.
+pub const CUSTOM_KEYS: [str; 14] = ["pitch", "size", "autotune", "robot", "monster", "alien", "wobble", "distortion", "radio", "retro", "echo", "reverb", "whisper", "lag"]
+pub const CUSTOM_LABELS: [str; 14] = ["Pitch", "Size", "Auto-tune", "Robot", "Monster", "Alien", "Wobble", "Distortion", "Radio", "Retro", "Echo", "Reverb", "Whisper", "Lag"]
+/// Where the sliders start.
+pub const CUSTOM_START: [i64; 14] = [-3, 0, 0, 30, 0, 0, 0, 0, 0, 0, 0, 30, 0, 0]
+
+pub fn custom_min(slider: u64) -> i64 { if slider < 2 { -12 } else { 0 } }
+pub fn custom_max(slider: u64) -> i64 { if slider < 2 { 12 } else { 100 } }
+
+/// Turns the Custom sliders into a voice.
+pub fn custom_params(c: [i64], id: u32) -> Params {
+    let f: [f32; 14] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0..14u64 { f[i] = std.num.clamp(c[i], custom_min(i), custom_max(i)).to_f32() }
+    for i in 2..14u64 { f[i] /= 100.0 }
+    let (monster, alien, wobble) = (f[4], f[5], f[6])
+    let (radio, retro) = (f[8], f[9])
+    let p = Params {
+        id, pitch: f[0], formant: f[1]
+        // a little snaps to every semitone; more leaves fewer notes to land on, so bigger jumps
+        scale: if c[2] <= 0 { SCALE_OFF } else if c[2] <= 40 { SCALE_CHROMATIC } else if c[2] <= 75 { SCALE_MAJOR } else { SCALE_PENTATONIC }
+        glitch: f[13], robot: f[3], robot_hz: 100.0
+        ring: 0.8 * alien, ring_hz: 120.0 + 300.0 * alien
+        vibrato: wobble, tremolo: 0.3 * wobble, tremolo_hz: 5.0
+        drive: std.f32.min(f[7] + 0.3 * monster + 0.5 * radio, 1.0)
+        echo: 0.6 * f[10], echo_ms: 320.0, echo_feedback: 0.45
+        reverb: 0.7 * f[11], reverb_size: 0.5 + 0.45 * f[11]
+        whisper: f[12]
+    }
+    if monster > 0.0 {
+        p.harm1 = -12.0
+        p.harm1_level = 0.7 * monster
+        p.bass_db = 5.0 * monster
+    }
+    if radio > 0.0 {
+        p.highpass = 200.0 + 400.0 * radio
+        p.lowpass = 6000.0 - 3200.0 * radio
+        p.steep = radio > 0.5
+        p.hiss = 0.15 * radio
+        p.squelch = radio >= 0.5
+    }
+    if retro > 0.0 {
+        p.crush_bits = 12.0 - 8.0 * retro
+        p.crush_every = 1.0 + 7.0 * retro
+    }
+    p.gate = monster > 0.0 || radio > 0.0 || retro > 0.0 || p.drive > 0.3
+    p
+}
+
+/// The voice changer's settings.
+@derive(Eq)
+pub struct Settings {
+    /// Whether the voice changer is on.
+    enabled: bool = false
+    /// The chosen voice's id.
+    preset: str = "robot"
+    /// Play your own (changed) voice in your headphones.
+    hear: bool = false
+    /// Per-voice slider positions, only for voices that were changed.
+    tweak_ids: Vec<str> = []
+    tweaks: Vec<Tweak> = []
+    custom: [i64; 14] = [-3, 0, 0, 30, 0, 0, 0, 0, 0, 0, 0, 30, 0, 0]
+}
+
+pub fn Settings.tweak(s: Settings, id: str) -> Tweak {
+    for i in 0..s.tweak_ids.len() { if s.tweak_ids[i] == id { return s.tweaks[i] } }
+    Tweak {}
+}
+
+/// Stores a voice's sliders, forgetting them again once they're back at the defaults.
+pub fn Settings.set_tweak(mut s: Settings, id: str, t: Tweak) {
+    let ids: Vec<str> = []
+    let kept: Vec<Tweak> = []
+    for i in 0..s.tweak_ids.len() {
+        if s.tweak_ids[i] != id {
+            ids.push(s.tweak_ids[i].clone())
+            kept.push(s.tweaks[i])
+        }
+    }
+    let untouched = t == Tweak {}
+    if !untouched {
+        ids.push(id.clone())
+        kept.push(t)
+    }
+    s.tweak_ids = ids
+    s.tweaks = kept
+}
+
+/// What the audio thread should do with the voice right now.
+pub fn Settings.params(s: Settings, voices: [Preset]) -> Params {
+    let at = index_of(voices, s.preset)
+    let base = voices[at].params
+    if voices[at].id == CUSTOM { return custom_params(s.custom, base.id) }
+    let t = s.tweak(voices[at].id)
+    let p = base.scaled(std.num.clamp(t.effects, 0, 200).to_f32() / 100.0)
+    let shift = std.num.clamp(t.pitch, -12, 12).to_f32()
+    let size = std.num.clamp(t.size, -12, 12).to_f32()
+    Params {
+        pitch: std.f32.clamp(p.pitch + shift, -24.0, 24.0)
+        formant: std.f32.clamp(p.formant + size, -14.0, 14.0)
+        harm1: std.f32.clamp(p.harm1 + shift, -24.0, 24.0)
+        harm2: std.f32.clamp(p.harm2 + shift, -24.0, 24.0)
+        ..p
+    }
+}
